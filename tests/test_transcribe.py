@@ -53,6 +53,35 @@ class TranscriptTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "не найдена"):
                 app.preflight(args)
 
+    def test_audio_with_cover_defaults_to_whisper_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source = folder / "lecture.mp3"
+            config = folder / "settings.json"
+            app.write_json(config, {
+                "models": {"whisper": ".", "base_url": "invalid"},
+                "transcription": {"speakers": True, "num_speakers": 2},
+                "text": {"output_language": "ru"},
+                "slides": {"enabled": True, "mode": "vision"},
+                "outputs": {"pptx": True, "pdf": True, "obsidian": True},
+                "summary": {"enabled": True},
+            })
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
+                            "-f", "lavfi", "-i", "color=size=32x32", "-map", "0:a", "-map", "1:v",
+                            "-c:v", "png", "-frames:v", "1", "-disposition:v", "attached_pic",
+                            str(source)], check=True)
+            raw = {"language": "en", "segments": [{"start": 0, "end": 1, "text": "Original speech.", "words": []}]}
+            with patch("sys.argv", ["transcribe.py", str(source), "--config", str(config)]), \
+                    patch.object(app, "recognize", return_value=raw) as recognize, \
+                    patch.object(app.importlib.util, "find_spec", return_value=True) as find_spec:
+                app.main()
+            recognize.assert_called_once()
+            find_spec.assert_called_once_with("mlx_whisper" if app.backend_name() == "mlx" else "faster_whisper")
+            output = source.with_suffix("")
+            self.assertEqual({path.name for path in output.iterdir()},
+                             {"raw-transcript.json", "transcript.json", "transcript.md"})
+            self.assertIn("Original speech.", (output / "transcript.md").read_text(encoding="utf-8"))
+
     def test_summary_child_runs_after_transcript_and_inherits_progress_output(self):
         native_run = subprocess.run
         child_calls = []
@@ -123,7 +152,8 @@ class TranscriptTests(unittest.TestCase):
             raw = {"language": "ru", "segments": [
                 {"start": 0, "end": 1, "text": "Исходная реплика.", "words": []}]}
             argv = ["transcribe.py", str(source), "--no-speakers", "--no-summarize", "--output-language", "ru"]
-            with patch("sys.argv", argv), patch.object(app, "recognize", return_value=raw), \
+            with patch("sys.argv", argv), patch.object(app, "preflight"), \
+                    patch.object(app, "recognize", return_value=raw), \
                     patch.object(app, "load_model", side_effect=AssertionError("не нужна загрузка")), \
                     patch.object(app, "chat", side_effect=AssertionError("не нужен перевод")):
                 app.main()
@@ -156,9 +186,10 @@ class TranscriptTests(unittest.TestCase):
         with patch.object(app, "chat", side_effect=translate) as chat, patch("builtins.print") as output:
             result = app.translate_utterances(items, "ru", args)
         self.assertEqual([item["text"] for item in result], ["Перевод 0", "Перевод 1", "Перевод 2"])
-        self.assertEqual(chat.call_count, 4)
+        self.assertEqual(chat.call_count, 5)
         messages = [call.args[0] for call in output.call_args_list]
         self.assertTrue(any("изменила порядок" in message for message in messages))
+        self.assertTrue(any("100% (3/3 реплик)" in message for message in messages))
 
     def test_translation_keeps_valid_prefix_and_requests_only_remainder(self):
         args = argparse.Namespace(lm_url="http://127.0.0.1:1234/v1", translation_model="test",
@@ -184,6 +215,17 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(result[0]["text"], "Текст")
         self.assertEqual(chat.call_count, 2)
 
+    def test_translation_retries_batch_before_splitting(self):
+        args = argparse.Namespace(lm_url="http://127.0.0.1:1234/v1", translation_model="test",
+                                  translation_max_tokens=100, translation_timeout=10,
+                                  translation_reasoning="off", translation_chunk_chars=1000)
+        items = [{"start": i, "end": i + 1, "speaker": "", "text": f"Text {i}"} for i in range(3)]
+        responses = ["not json", json.dumps([{"id": i, "text": f"Перевод {i}"} for i in range(3)])]
+        with patch.object(app, "chat", side_effect=responses) as chat:
+            result = app.translate_utterances(items, "ru", args)
+        self.assertEqual([item["text"] for item in result], [f"Перевод {i}" for i in range(3)])
+        self.assertEqual(chat.call_count, 2)
+
     def test_translation_auto_settings_fit_model_context(self):
         self.assertEqual(app.fit_translation_context(131072), (32000, 8192))
         self.assertEqual(app.fit_translation_context(8192), (2048, 2048))
@@ -204,7 +246,7 @@ class TranscriptTests(unittest.TestCase):
             return json.dumps([{"id": item["id"], "text": f"Перевод {item['id']}"} for item in source])
         with patch.object(app, "chat", side_effect=translate), patch("builtins.print"):
             result = app.translate_utterances(items, "ru", args)
-        self.assertEqual(sizes, [8, 4, 2, 2, 2, 2])
+        self.assertEqual(sizes, [8, 8, 4, 4, 2, 2, 2, 2])
         self.assertEqual([item["text"] for item in result], [f"Перевод {i}" for i in range(8)])
 
     def test_speaker_change_splits_whisper_segment_at_word(self):

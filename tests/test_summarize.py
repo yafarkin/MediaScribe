@@ -197,6 +197,29 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(payload["reasoning"], "off")
         self.assertFalse(payload["store"])
 
+    def test_model_without_reasoning_configuration_retries_without_it(self):
+        error = RuntimeError('LM Studio HTTP 400: {"error": {"param": "reasoning", '
+                             '"message": "Model does not expose reasoning configuration."}}')
+        response = {"output": [{"type": "message", "content": "Lecture summary"}],
+                    "stats": {"total_output_tokens": 30}}
+        with patch.object(lmstudio, "request_json", side_effect=[error, response]) as request:
+            result = lmstudio.chat("http://127.0.0.1:1234/v1", "test", [])
+        self.assertEqual(result, "Lecture summary")
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_args_list[0].args[2]["reasoning"], "off")
+        self.assertNotIn("reasoning", request.call_args_list[1].args[2])
+
+    def test_stream_retries_without_unsupported_reasoning_configuration(self):
+        error = RuntimeError('LM Studio HTTP 400: {"error": {"param": "reasoning", '
+                             '"message": "Model does not expose reasoning configuration."}}')
+        response = {"output": [{"type": "message", "content": "Lecture summary"}],
+                    "stats": {"total_output_tokens": 30}}
+        with patch.object(lmstudio, "request_stream", side_effect=[error, response]) as request:
+            result = lmstudio.chat("http://127.0.0.1:1234/v1", "test", [], on_event=lambda e: None)
+        self.assertEqual(result, "Lecture summary")
+        self.assertEqual(request.call_count, 2)
+        self.assertNotIn("reasoning", request.call_args_list[1].args[2])
+
     def test_hierarchical_reduction_finishes_and_keeps_intermediate_notes(self):
         args = argparse.Namespace(chunk_chars=1000, lm_url="http://127.0.0.1:1234/v1", model="test", max_tokens=4096, timeout=60, reasoning="off")
         def fake_chat(url, model, messages, **kwargs):

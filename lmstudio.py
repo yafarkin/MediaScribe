@@ -247,10 +247,22 @@ def chat(base_url, model, messages, max_tokens=4096, timeout=600, reasoning="off
     if reasoning != "auto":
         payload["reasoning"] = reasoning
     base = local_endpoint(base_url).removesuffix("/v1")
-    if on_event is None:
-        result = request_json(base, "/api/v1/chat", payload, timeout=timeout)
-    else:
-        result = request_stream(base, "/api/v1/chat", payload, timeout, on_event)
+
+    def request(chat_payload):
+        if on_event is None:
+            return request_json(base, "/api/v1/chat", chat_payload, timeout=timeout)
+        return request_stream(base, "/api/v1/chat", chat_payload, timeout, on_event)
+
+    try:
+        result = request(payload)
+    except RuntimeError as error:
+        message = str(error)
+        if (reasoning == "auto" or "LM Studio HTTP 400:" not in message
+                or "does not expose reasoning configuration" not in message):
+            raise
+        fallback_payload = payload.copy()
+        fallback_payload.pop("reasoning", None)
+        result = request(fallback_payload)
     try:
         text = "\n\n".join(item["content"] for item in result["output"] if item["type"] == "message")
     except (KeyError, TypeError) as error:

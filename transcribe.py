@@ -255,11 +255,19 @@ def fit_translation_context(context_length, chunk_chars=None, max_tokens=None):
 
 def translate_utterances(items, language, args):
     learned = {"items": None, "chars": None}
+    completed = 0
+
+    def show_progress():
+        percent = completed * 100 // len(items)
+        filled = round(30 * completed / len(items))
+        bar = "█" * filled + "░" * (30 - filled)
+        print(f"Перевод: [{bar}] {percent}% ({completed}/{len(items)} реплик)", flush=True)
 
     def batch_chars(batch):
         return sum(len(items[index]["text"]) + 32 for index in batch)
 
     def translate_batch(batch):
+        nonlocal completed
         if len(batch) > 1 and learned["items"] is not None and (
                 len(batch) > learned["items"] or batch_chars(batch) > learned["chars"]):
             middle = len(batch) // 2
@@ -274,7 +282,8 @@ def translate_utterances(items, language, args):
             {"role": "user", "content": json.dumps(source, ensure_ascii=False)},
         ]
         last_error = None
-        for _ in range(3 if len(batch) == 1 else 1):
+        attempts = 3 if len(batch) == 1 else 2
+        for attempt in range(attempts):
             try:
                 response = chat(args.lm_url, args.translation_model, messages,
                                 max_tokens=args.translation_max_tokens, timeout=args.translation_timeout,
@@ -301,6 +310,8 @@ def translate_utterances(items, language, args):
                 learned["items"] = len(values) if learned["items"] is None else max(learned["items"], len(values))
                 chars = batch_chars(batch[:len(values)])
                 learned["chars"] = chars if learned["chars"] is None else max(learned["chars"], chars)
+                completed += len(values)
+                show_progress()
                 if ids != batch:
                     print(f"Перевод: получено {len(values)} из {len(batch)} реплик; "
                           f"запрашиваю оставшиеся {len(batch) - len(values)}", flush=True)
@@ -310,6 +321,8 @@ def translate_utterances(items, language, args):
                 last_error = RuntimeError("Модель перевода не вернула JSON-массив.")
             except RuntimeError as error:
                 last_error = error
+            if attempt + 1 < attempts:
+                print(f"Перевод: {last_error}; повторная попытка", flush=True)
         if len(batch) == 1:
             raise last_error
         middle = len(batch) // 2
@@ -321,6 +334,8 @@ def translate_utterances(items, language, args):
     translated = []
     index = 0
     number = 1
+    if items:
+        show_progress()
     while index < len(items):
         char_limit = min(args.translation_chunk_chars, learned["chars"] or args.translation_chunk_chars)
         item_limit = learned["items"]
@@ -532,6 +547,8 @@ def markdown(title, utterance_list, slides, mode=None, timestamps="segment", par
 
 def parser():
     p = argparse.ArgumentParser(description="MediaScribe: транскрипция аудио/видео, конспект, PowerPoint, PDF и Obsidian.",
+                                epilog="Для аудиофайла по умолчанию выполняется только расшифровка Whisper. "
+                                       "Дополнительные этапы можно запросить явно в командной строке.",
                                 formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("file", type=Path, help="Исходный аудио- или видеофайл")
     p.add_argument("--config", type=Path, help="JSON-конфигурация; по умолчанию config.json рядом со скриптом")
@@ -591,8 +608,22 @@ def main():
         parser().print_help()
         return
     p, args = parse_args(parser, "transcribe")
+    source = args.file.expanduser().resolve()
+    if not source.is_file():
+        p.error(f"Файл не найден: {source}")
+    configure_offline()
+    info = media_info(source)
+    has_video = any(s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic")
+                    for s in info["streams"])
+    if not has_video:
+        # Replace config defaults while preserving explicitly requested CLI options.
+        config_path = args.config
+        p.set_defaults(output_language=None, summarize=False, slides=False, pptx=False,
+                       pdf=False, obsidian=False, speakers=False, num_speakers=None)
+        args = p.parse_args()
+        args.config = config_path
     args.skip_translation = False
-    if args.context_length < 1:
+    if (has_video or args.output_language or args.summarize or args.slides) and args.context_length < 1:
         p.error("context-length должен быть положительным")
     if args.output_language:
         args.output_language = args.output_language.strip()
@@ -637,23 +668,18 @@ def main():
         find_font(args.pdf_font_file)
     if args.paragraph_seconds <= 0 or args.timestamp_interval <= 0:
         p.error("paragraph-seconds и timestamp-interval должны быть положительными")
-    if (args.sample_interval <= 0 or args.settle < 0 or not 0 < args.scene_threshold < 1
-            or args.min_slide_interval < 0 or args.speech_window <= 0 or args.vision_max_tokens < 1):
+    if has_video and (args.sample_interval <= 0 or args.settle < 0 or not 0 < args.scene_threshold < 1
+                      or args.min_slide_interval < 0 or args.speech_window <= 0 or args.vision_max_tokens < 1):
         p.error("Нужны sample-interval > 0, settle >= 0, 0 < scene-threshold < 1, "
                 "min-slide-interval >= 0, speech-window > 0 и vision-max-tokens > 0")
     if args.num_speakers is not None and (not args.speakers or args.num_speakers < 1):
         p.error("--num-speakers требует --speakers и положительное число")
+    if args.slides and not has_video:
+        p.error("Для --slides нужна видеодорожка, обложка аудиофайла не подходит")
     if args.slides and args.slides_mode == "vision":
         if not args.vision_model:
             p.error("Для vision укажите --vision-model")
         provider_endpoint(args.lm_url, args.provider)
-    source = args.file.expanduser().resolve()
-    if not source.is_file():
-        p.error(f"Файл не найден: {source}")
-    configure_offline()
-    info = media_info(source)
-    if args.slides and not any(s["codec_type"] == "video" and not s.get("disposition", {}).get("attached_pic") for s in info["streams"]):
-        p.error("Для --slides нужна видеодорожка, обложка аудиофайла не подходит")
     preflight(args)
     parent = (args.output_root or source.parent).expanduser().resolve()
     destination = parent / source.stem
