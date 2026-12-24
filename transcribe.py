@@ -32,11 +32,81 @@ GIGAAM_LANGUAGES = "auto ru en kk ky uz be fr es ba ka hy ro tk az tg de it nl p
 GIGAAM_FILES = ("config.json", "modeling_gigaam.py", "model.safetensors", "vad.safetensors",
                 "vad_config.json", "raw_tokenizer.model", "e2e_tokenizer.model")
 GIGAAM_MODULES = ("transformers", "torch", "torchaudio", "soundfile", "sentencepiece", "omegaconf")
+LAST_ASR = ROOT / "models" / ".last-asr"
 SPEAKER_MODEL = "pyannote/speaker-diarization-community-1"
 
 
 def backend_name():
     return "mlx" if sys.platform == "darwin" and platform.machine() == "arm64" else "faster"
+
+
+def model_files(asr):
+    if asr == "gigaam":
+        return GIGAAM_DIR, GIGAAM_FILES
+    if asr == "speakers":
+        return ROOT / "models/speakers", ("config.yaml", "embedding/pytorch_model.bin",
+                                         "segmentation/pytorch_model.bin", "plda/plda.npz",
+                                         "plda/xvec_transform.npz")
+    if backend_name() == "mlx":
+        return ROOT / "models/whisper-mlx", ("config.json", "weights.npz")
+    return ROOT / "models/whisper-faster", ("config.json", "model.bin", "tokenizer.json")
+
+
+def available_asr(whisper_model):
+    available = []
+    for name in ("whisper", "gigaam"):
+        folder, files = model_files(name)
+        if name == "whisper" and whisper_model:
+            folder = Path(whisper_model).expanduser()
+        if all(resume.exists(folder / file) for file in files):
+            available.append(name)
+    return available
+
+
+def select_asr(args, destination, raw):
+    if args.asr and args.asr != "auto":
+        return args.asr
+    # Continue the same recording even if a different model was used more recently.
+    partial = destination / "recognition.parts.json"
+    if raw is None and partial.is_file() and not args.reuse_transcript:
+        raw = resume.read_json(partial)["raw"]
+    if raw is not None:
+        return "gigaam" if raw.get("backend") == "gigaam" else "whisper"
+    if args.reuse_transcript:
+        raise RuntimeError(f"Нет сохранённой расшифровки в {destination}")
+    available = available_asr(args.model)
+    if not available:
+        raise RuntimeError("Нет полностью скачанных моделей распознавания. Запустите setup.sh или setup.bat.")
+    if len(available) == 1:
+        return available[0]
+    try:
+        last = LAST_ASR.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        last = None
+    if last in available:
+        return last
+    raise RuntimeError("Найдены Whisper и GigaAM. Для первого запуска укажите --asr whisper "
+                       "или --asr gigaam. После распознавания выбор сохранится.")
+
+
+def remember_asr(name):
+    try:
+        LAST_ASR.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=LAST_ASR.parent, mode="w", encoding="utf-8", delete=False) as f:
+            f.write(name + "\n")
+        Path(f.name).replace(LAST_ASR)
+    except OSError as error:
+        print(f"Не удалось сохранить выбор модели: {error}", file=sys.stderr)
+
+
+def use_project_environment(asr):
+    env = ROOT / (".cache/gigaam-env" if asr == "gigaam" else ".venv")
+    python = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if python.is_file() and Path(sys.prefix).resolve() != env.resolve():
+        command = [str(python), str(ROOT / "transcribe.py"), *sys.argv[1:]]
+        if os.name == "nt":
+            sys.exit(subprocess.call(command))
+        os.execv(str(python), command)
 
 
 def configure_offline():
@@ -694,7 +764,8 @@ def parser():
                    help="Базовый URL выбранного провайдера")
     p.add_argument("--api-key", help="Ключ API; безопаснее задать переменную окружения провайдера")
     p.add_argument("--output-root", type=Path, help="Родительская папка результата; по умолчанию рядом с исходником")
-    p.add_argument("--asr", choices=["whisper", "gigaam"], default="whisper", help="Модель распознавания речи")
+    p.add_argument("--asr", choices=["auto", "whisper", "gigaam"], default="auto",
+                   help="auto выбирает единственную скачанную или последнюю использованную модель")
     p.add_argument("--language", choices=GIGAAM_LANGUAGES, default="auto", help="Язык речи. Для Whisper доступны auto, ru, en. Для GigaAM доступен весь список")
     p.add_argument("--output-language", help="Язык перевода транскрипции и конспекта, например ru, en или de")
     p.add_argument("--translation-model", help="Текстовая модель для перевода; по умолчанию используется --summary-model")
@@ -760,6 +831,12 @@ def main():
                        pdf=False, obsidian=False, speakers=False, num_speakers=None)
         args = p.parse_args()
         args.config = config_path
+    parent = (args.output_root or source.parent).expanduser().resolve()
+    destination = parent / source.stem
+    cached = destination / "raw-transcript.json"
+    fingerprint = {"path": str(source), "size": source.stat().st_size, "mtime_ns": source.stat().st_mtime_ns}
+    raw = resume.read_run(destination, fingerprint)
+    args.asr = select_asr(args, destination, raw)
     args.skip_translation = False
     if (has_video or args.output_language or args.summarize or args.slides) and args.context_length < 1:
         p.error("context-length должен быть положительным")
@@ -811,12 +888,8 @@ def main():
         if not args.vision_model:
             p.error("Для vision укажите --vision-model")
         provider_endpoint(args.lm_url, args.provider)
-    parent = (args.output_root or source.parent).expanduser().resolve()
-    destination = parent / source.stem
-    cached = destination / "raw-transcript.json"
-    fingerprint = {"path": str(source), "size": source.stat().st_size, "mtime_ns": source.stat().st_mtime_ns}
     key = resume.settings_key(args)
-    raw = resume.inspect_run(destination, fingerprint, args, key)
+    resume.validate_run(raw, args, key)
     cached_turns = None
     cached_slides = []
     cached_summary = None
@@ -868,6 +941,9 @@ def main():
     if args.pdf:
         from export_pdf import find_font
         find_font(args.pdf_font_file)
+    if raw is None:
+        use_project_environment(args.asr)
+        print(f"Модель распознавания: {args.asr}", flush=True)
     preflight(pending)
     destination.mkdir(parents=True, exist_ok=not args.reuse_transcript)
     if cached_summary is not None:
@@ -904,6 +980,8 @@ def main():
             raw["settings_key"] = key
             raw["slides_complete"] = bool(cached_slides)
             write_json(destination / "raw-transcript.json", raw)
+            if not args.reuse_transcript:
+                remember_asr(args.asr)
             (destination / "recognition.parts.json").unlink(missing_ok=True)
         turns = diarize(wav, args) if need_speakers else cached_turns
         if turns is not None and (need_speakers or args.reuse_transcript):

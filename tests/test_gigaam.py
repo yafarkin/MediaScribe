@@ -12,6 +12,11 @@ import transcribe as app
 
 
 class GigaAMTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(app, "use_project_environment"))
+        self.enterContext(patch.object(app, "remember_asr"))
+        self.enterContext(patch.object(app, "available_asr", return_value=["whisper"]))
+
     def test_prepare_downloads_pinned_model_separately(self):
         hub = MagicMock()
         with patch.dict(sys.modules, {"huggingface_hub": hub}), \

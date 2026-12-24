@@ -13,6 +13,11 @@ import transcribe as app
 
 
 class TranscriptTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(app, "use_project_environment"))
+        self.enterContext(patch.object(app, "remember_asr"))
+        self.enterContext(patch.object(app, "available_asr", return_value=["whisper"]))
+
     def recognition_args(self, tmp):
         return argparse.Namespace(model=Path(tmp), language="auto", prompt="", device="cpu")
 

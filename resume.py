@@ -45,7 +45,7 @@ def read_slides(folder):
     return slides
 
 
-def inspect_run(folder, fingerprint, args, key):
+def read_run(folder, fingerprint):
     if not folder.exists():
         return None
     if not folder.is_dir() or folder.is_symlink():
@@ -62,7 +62,11 @@ def inspect_run(folder, fingerprint, args, key):
     if not isinstance(raw.get("segments"), list) or any(
             not isinstance(s, dict) or not {"start", "end", "text"} <= s.keys() for s in raw["segments"]):
         raise RuntimeError(f"Некорректные сегменты в {raw_path}")
-    if not args.reuse_transcript:
+    return raw
+
+
+def validate_run(raw, args, key):
+    if raw is not None and not args.reuse_transcript:
         backend = "gigaam" if raw.get("backend") == "gigaam" else "whisper"
         if backend != args.asr or raw.get("settings_key", key) != key:
             raise RuntimeError("Изменились параметры. Для нового распознавания задайте другой --output-root, "
@@ -73,4 +77,3 @@ def inspect_run(folder, fingerprint, args, key):
             if (target if target != language else "") != (raw.get("output_language") or "").lower():
                 raise RuntimeError("Язык перевода изменился. Используйте --reuse-transcript.")
         print("Найдена расшифровка исходника. Проверяю оставшиеся этапы…", flush=True)
-    return raw

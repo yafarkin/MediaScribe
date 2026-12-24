@@ -68,16 +68,16 @@ class ResumeTests(unittest.TestCase):
                 self.assertEqual([s["time"] for s in slides], [1, 5])
 
     def test_refuse_unknown_folder_and_wrong_engine(self):
-        args = app.parser().parse_args(["test.wav"])
+        args = app.parser().parse_args(["test.wav", "--asr", "whisper"])
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            self.assertIsNone(resume.inspect_run(folder, {}, args, "key"))
+            self.assertIsNone(resume.read_run(folder, {}))
             (folder / "other").write_text("keep")
             with self.assertRaises(RuntimeError):
-                resume.inspect_run(folder, {}, args, "key")
+                resume.read_run(folder, {})
             app.write_json(folder / "raw-transcript.json", {"segments": [], "source": {}, "backend": "gigaam"})
             with self.assertRaises(RuntimeError):
-                resume.inspect_run(folder, {}, args, "key")
+                resume.validate_run(resume.read_run(folder, {}), args, "key")
 
     def test_setup_installs_missing_components_in_order(self):
         with patch.object(bootstrap, "model_ready", side_effect=[False, True]), \

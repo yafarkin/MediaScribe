@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 
-from transcribe import ROOT, GIGAAM_DIR, GIGAAM_FILES, backend_name, configure_media_path
+from transcribe import ROOT, model_files, configure_media_path
 
 
 def confirm(question):
@@ -50,18 +50,6 @@ def check_media(interactive, python):
         return check_media(False, python)
     print("Установите FFmpeg или повторите настройку. https://ffmpeg.org/download.html")
     return False
-
-
-def model_files(asr):
-    if asr == "gigaam":
-        return GIGAAM_DIR, GIGAAM_FILES
-    if asr == "speakers":
-        return ROOT / "models/speakers", ("config.yaml", "embedding/pytorch_model.bin",
-                                         "segmentation/pytorch_model.bin", "plda/plda.npz",
-                                         "plda/xvec_transform.npz")
-    if backend_name() == "mlx":
-        return ROOT / "models/whisper-mlx", ("config.json", "weights.npz")
-    return ROOT / "models/whisper-faster", ("config.json", "model.bin", "tokenizer.json")
 
 
 def model_ready(name):

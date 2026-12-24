@@ -11,7 +11,7 @@
     "vision": "qwen/qwen3.5-9b"
   },
   "transcription": {
-    "asr": "whisper",
+    "asr": "auto",
     "language": "auto",
     "prompt": "",
     "device": "cpu",
