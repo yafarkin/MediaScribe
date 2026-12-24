@@ -787,63 +787,110 @@ def markdown(title, utterance_list, slides, mode=None, timestamps="segment", par
     return "\n".join(lines)
 
 
+class TranscribeParser(argparse.ArgumentParser):
+    def format_help(self):
+        return f"""python {self.prog} ФАЙЛ [параметры]
+
+По умолчанию — только локальная расшифровка аудио или видео.
+
+  --asr МОДЕЛЬ           auto, whisper или gigaam
+  --language КОД         Язык речи, например ru или en
+  --speakers             Разделить голоса
+  --slides               Сохранить слайды из видео
+  --summarize            Создать конспект через языковую модель
+  --output-language КОД  Перевести текст через языковую модель
+  --output-root ПАПКА    Выбрать папку для результатов
+  --reuse-transcript     Использовать готовую расшифровку
+  --timestamps ВИД       Таймкоды в Markdown, none отключает их
+  --help-all             Все параметры по разделам
+
+Экспорт слайдов и текста из видео — --pptx, --pdf, --obsidian.
+
+Примеры
+  python {self.prog} "Лекция.mov"
+  python {self.prog} "Встреча.m4a" --speakers
+  python {self.prog} "Доклад.mp4" --slides --summarize
+"""
+
+
+class FullHelp(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(argparse.ArgumentParser.format_help(parser), end="")
+        parser.exit()
+
+
 def parser():
-    p = argparse.ArgumentParser(description="MediaScribe: транскрипция аудио/видео, конспект, PowerPoint, PDF и Obsidian.",
-                                epilog="Для аудиофайла по умолчанию выполняется только расшифровка. "
-                                       "Дополнительные этапы можно запросить явно в командной строке.",
-                                formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    p.add_argument("file", type=Path, help="Исходный аудио- или видеофайл")
-    p.add_argument("--config", type=Path, help="JSON-конфигурация; по умолчанию config.json рядом со скриптом")
-    p.add_argument("--provider", choices=PROVIDERS, default="lmstudio", help="Провайдер перевода, слайдов и конспекта")
-    p.add_argument("--base-url", "--lm-url", dest="lm_url", default="http://127.0.0.1:1234/v1",
-                   help="Базовый URL выбранного провайдера")
-    p.add_argument("--api-key", help="Ключ API; безопаснее задать переменную окружения провайдера")
-    p.add_argument("--output-root", type=Path, help="Родительская папка результата; по умолчанию рядом с исходником")
-    p.add_argument("--asr", choices=["auto", "whisper", "gigaam"], default="auto",
-                   help="auto выбирает единственную скачанную или последнюю использованную модель")
-    p.add_argument("--language", choices=GIGAAM_LANGUAGES, default="auto", help="Язык речи. Для Whisper доступны auto, ru, en. Для GigaAM доступен весь список")
-    p.add_argument("--output-language", help="Язык перевода транскрипции и конспекта, например ru, en или de")
-    p.add_argument("--translation-model", help="Текстовая модель для перевода; по умолчанию используется --summary-model")
-    p.add_argument("--translation-chunk-chars", type=int, help="Примерный размер части перевода; по умолчанию подбирается под контекст модели")
-    p.add_argument("--translation-max-tokens", type=int, help="Лимит ответа на часть перевода; по умолчанию подбирается под контекст модели")
-    p.add_argument("--translation-timeout", type=float, default=600, help="Таймаут каждого запроса перевода, секунды")
-    p.add_argument("--translation-reasoning", choices=["off", "auto"], default="off", help="Режим thinking модели перевода в LM Studio")
-    p.add_argument("--model", type=Path, help="Папка локальной модели Whisper")
-    p.add_argument("--prompt", default="", help="Термины и имена для Whisper, без изменения расшифровки моделью LLM")
-    p.add_argument("--device", choices=["cpu", "cuda"], default="cpu", help="Для GigaAM, faster-whisper и pyannote; MLX всегда использует Metal")
-    p.add_argument("--speakers", action=argparse.BooleanOptionalAction, default=False, help="Определять нескольких говорящих через локальную pyannote")
-    p.add_argument("--num-speakers", type=int, help="Известное число говорящих; требует --speakers")
-    p.add_argument("--speaker-model", type=Path, help="Папка локальной модели pyannote")
-    p.add_argument("--slides", action=argparse.BooleanOptionalAction, default=False, help="Найти и сохранить кадры со слайдами")
-    p.add_argument("--pptx", action=argparse.BooleanOptionalAction, default=False, help="Собрать <имя видео>.pptx с речью в заметках; для нового запуска включает --slides")
-    p.add_argument("--pdf", action=argparse.BooleanOptionalAction, default=False, help="Собрать <имя видео>.pdf: слайды и речь; для нового запуска включает --slides")
-    p.add_argument("--pdf-font-file", type=Path, help="TTF-шрифт для PDF; по умолчанию локальный Arial или DejaVu Sans")
-    p.add_argument("--obsidian", action=argparse.BooleanOptionalAction, default=False, help="Собрать папку obsidian с summary.md, presentation.md и кадрами")
-    p.add_argument("--slides-mode", choices=["heuristic", "vision"], default="heuristic", help="Отбор по геометрии либо дополнительная проверка через выбранную модель")
-    p.add_argument("--vision-model", help="Идентификатор модели с поддержкой изображений")
-    p.add_argument("--vision-max-tokens", type=int, default=250, help="Лимит ответа модели при проверке одного кадра")
-    p.add_argument("--context-length", type=int, default=32768, help="Контекст модели и основа для размера частей конспекта")
-    p.add_argument("--sample-interval", type=float, default=1.0, help="Интервал проверки кадров, секунды")
-    p.add_argument("--scene-threshold", type=float, default=0.06, help="Порог изменения кадра от 0 до 1; меньше означает больше кандидатов")
-    p.add_argument("--settle", type=float, default=1.5, help="Ожидание стабильного кадра после изменения, секунды")
-    p.add_argument("--min-slide-interval", type=float, default=0, help="Минимальный интервал между сохранёнными кадрами, секунды; 0 отключает ограничение")
-    p.add_argument("--require-speech", action=argparse.BooleanOptionalAction, default=False,
-                   help="Сохранять кадры только при наличии речи в соседнем окне времени")
-    p.add_argument("--speech-window", type=float, default=20, help="Окно поиска речи до и после кадра, секунды")
-    p.add_argument("--reuse-transcript", action=argparse.BooleanOptionalAction, default=False, help="Использовать raw-transcript.json вместо повторного распознавания")
-    p.add_argument("--timestamps", choices=["segment", "start", "paragraph", "interval", "none"], default="segment",
-                   help="Формат таймкодов Markdown; JSON всегда содержит исходное время")
-    p.add_argument("--paragraph-seconds", type=float, default=45, help="Максимальная длительность объединённого абзаца")
-    p.add_argument("--timestamp-interval", type=float, default=60, help="Минимальный интервал отметок для --timestamps interval")
-    p.add_argument("--summarize", action=argparse.BooleanOptionalAction, default=False, help="После транскрипции создать summary.md")
-    p.add_argument("--summary-model", default="qwen/qwen3.5-9b", help="Идентификатор текстовой модели")
-    p.add_argument("--summary-prompt-file", type=Path, default=ROOT / "summary-prompt.md", help="Свой полный промпт вместо встроенных профилей")
-    p.add_argument("--summary-type", choices=["auto", "lecture", "tutorial", "review", "conversation", "meeting", "gameplay", "general"],
-                   default="auto", help="Формат видео для конспекта; auto определяет его отдельным запросом")
-    p.add_argument("--summary-chunk-chars", type=int, help="Размер части транскрипции для конспекта; по умолчанию подбирается под контекст модели")
-    p.add_argument("--summary-max-tokens", type=int, help="Лимит ответа модели; по умолчанию подбирается под контекст модели")
-    p.add_argument("--summary-timeout", type=float, default=600, help="Таймаут ожидания ответа, секунды")
-    p.add_argument("--summary-reasoning", choices=["off", "auto"], default="off", help="Режим thinking конспекта в LM Studio")
+    p = TranscribeParser(usage="%(prog)s ФАЙЛ [параметры]", add_help=False,
+                         description="Локальная расшифровка аудио и видео. Дополнительные этапы включаются отдельно.")
+    p.add_argument("-h", "--help", action="help", help="Краткая справка")
+    p.add_argument("--help-all", action=FullHelp, nargs=0, dest="help", default=argparse.SUPPRESS,
+                   help="Все параметры по разделам")
+    p.add_argument("file", metavar="ФАЙЛ", type=Path, help="Исходный аудио- или видеофайл")
+
+    group = p.add_argument_group("Распознавание")
+    group.add_argument("--asr", choices=["auto", "whisper", "gigaam"], default="auto",
+                       help="Модель речи. auto выбирает единственную или последнюю использованную")
+    group.add_argument("--language", choices=GIGAAM_LANGUAGES, default="auto", help="Язык речи, например ru или en. По умолчанию auto")
+    group.add_argument("--speakers", action=argparse.BooleanOptionalAction, default=False, help="Определять нескольких говорящих через локальную pyannote")
+    group.add_argument("--num-speakers", type=int, help="Известное число говорящих; требует --speakers")
+    group.add_argument("--model", type=Path, help="Папка локальной модели Whisper")
+    group.add_argument("--prompt", default="", help="Термины и имена для Whisper, без изменения расшифровки моделью LLM")
+    group.add_argument("--device", choices=["cpu", "cuda"], default="cpu", help="Для GigaAM, faster-whisper и pyannote; MLX всегда использует Metal")
+    group.add_argument("--speaker-model", type=Path, help="Папка локальной модели pyannote")
+
+    group = p.add_argument_group("Текст и файлы")
+    group.add_argument("--timestamps", choices=["segment", "start", "paragraph", "interval", "none"], default="segment",
+                       help="Таймкоды в Markdown. none отключает их")
+    group.add_argument("--output-root", type=Path, help="Куда сохранить результат (по умолчанию рядом с файлом)")
+    group.add_argument("--reuse-transcript", action=argparse.BooleanOptionalAction, default=False, help="Создать новый вариант из готовой расшифровки")
+    group.add_argument("--paragraph-seconds", type=float, default=45, help="Максимальная длительность объединённого абзаца")
+    group.add_argument("--timestamp-interval", type=float, default=60, help="Минимальный интервал отметок для --timestamps interval")
+
+    group = p.add_argument_group("Перевод")
+    group.add_argument("--output-language", help="Перевести текст на указанный язык через языковую модель")
+    group.add_argument("--translation-model", help="Текстовая модель для перевода; по умолчанию используется --summary-model")
+    group.add_argument("--translation-chunk-chars", type=int, help="Примерный размер части перевода; по умолчанию подбирается под контекст модели")
+    group.add_argument("--translation-max-tokens", type=int, help="Лимит ответа на часть перевода; по умолчанию подбирается под контекст модели")
+    group.add_argument("--translation-timeout", type=float, default=600, help="Таймаут каждого запроса перевода, секунды")
+    group.add_argument("--translation-reasoning", choices=["off", "auto"], default="off", help="Режим thinking модели перевода в LM Studio")
+
+    group = p.add_argument_group("Конспект")
+    group.add_argument("--summarize", action=argparse.BooleanOptionalAction, default=False, help="Создать конспект через языковую модель")
+    group.add_argument("--summary-type", choices=["auto", "lecture", "tutorial", "review", "conversation", "meeting", "gameplay", "general"],
+                       default="auto", help="Формат видео для конспекта; auto определяет его отдельным запросом")
+    group.add_argument("--summary-model", default="qwen/qwen3.5-9b", help="Идентификатор текстовой модели")
+    group.add_argument("--summary-prompt-file", type=Path, default=ROOT / "summary-prompt.md", help="Свой полный промпт вместо встроенных профилей")
+    group.add_argument("--summary-chunk-chars", type=int, help="Размер части транскрипции для конспекта; по умолчанию подбирается под контекст модели")
+    group.add_argument("--summary-max-tokens", type=int, help="Лимит ответа модели; по умолчанию подбирается под контекст модели")
+    group.add_argument("--summary-timeout", type=float, default=600, help="Таймаут ожидания ответа, секунды")
+    group.add_argument("--summary-reasoning", choices=["off", "auto"], default="off", help="Режим thinking конспекта в LM Studio")
+
+    group = p.add_argument_group("Видео и экспорт")
+    group.add_argument("--slides", action=argparse.BooleanOptionalAction, default=False, help="Найти и сохранить кадры со слайдами")
+    group.add_argument("--pptx", action=argparse.BooleanOptionalAction, default=False, help="Создать презентацию со слайдами и заметками")
+    group.add_argument("--pdf", action=argparse.BooleanOptionalAction, default=False, help="Сохранить слайды и текст в PDF")
+    group.add_argument("--obsidian", action=argparse.BooleanOptionalAction, default=False, help="Собрать папку Obsidian со слайдами и текстом")
+    group.add_argument("--pdf-font-file", type=Path, help="TTF-шрифт для PDF; по умолчанию локальный Arial или DejaVu Sans")
+
+    group = p.add_argument_group("Отбор слайдов")
+    group.add_argument("--slides-mode", choices=["heuristic", "vision"], default="heuristic", help="Отбор по геометрии либо дополнительная проверка через выбранную модель")
+    group.add_argument("--vision-model", help="Идентификатор модели с поддержкой изображений")
+    group.add_argument("--vision-max-tokens", type=int, default=250, help="Лимит ответа модели при проверке одного кадра")
+    group.add_argument("--sample-interval", type=float, default=1.0, help="Интервал проверки кадров, секунды")
+    group.add_argument("--scene-threshold", type=float, default=0.06, help="Порог изменения кадра от 0 до 1; меньше означает больше кандидатов")
+    group.add_argument("--settle", type=float, default=1.5, help="Ожидание стабильного кадра после изменения, секунды")
+    group.add_argument("--min-slide-interval", type=float, default=0, help="Минимальный интервал между сохранёнными кадрами, секунды; 0 отключает ограничение")
+    group.add_argument("--require-speech", action=argparse.BooleanOptionalAction, default=False,
+                       help="Сохранять кадры только при наличии речи в соседнем окне времени")
+    group.add_argument("--speech-window", type=float, default=20, help="Окно поиска речи до и после кадра, секунды")
+
+    group = p.add_argument_group("Настройки")
+    group.add_argument("--config", type=Path, help="JSON-конфигурация; по умолчанию config.json рядом со скриптом")
+    group.add_argument("--provider", choices=PROVIDERS, default="lmstudio", help="Провайдер перевода, слайдов и конспекта")
+    group.add_argument("--base-url", "--lm-url", dest="lm_url", default="http://127.0.0.1:1234/v1",
+                       help="Базовый URL выбранного провайдера")
+    group.add_argument("--api-key", help="Ключ API; безопаснее задать переменную окружения провайдера")
+    group.add_argument("--context-length", type=int, default=32768, help="Контекст модели и основа для размера частей конспекта")
     return p
 
 
@@ -873,7 +920,14 @@ def main():
     raw = resume.read_run(destination, fingerprint)
     args.asr = select_asr(args, destination, raw)
     args.skip_translation = False
-    if (has_video or args.output_language or args.summarize or args.slides) and args.context_length < 1:
+    # Older local-only video runs used --output-language "" in the resume key.
+    if has_video and args.output_language is None:
+        args.output_language = ""
+    exports_requested = args.pptx or args.pdf or args.obsidian
+    if exports_requested and not args.reuse_transcript:
+        args.slides = True
+    needs_vision = args.slides and args.slides_mode == "vision"
+    if (args.output_language or args.summarize or needs_vision) and args.context_length < 1:
         p.error("context-length должен быть положительным")
     if args.output_language:
         args.output_language = args.output_language.strip()
@@ -906,12 +960,9 @@ def main():
         if args.summary_prompt_file != (ROOT / "summary-prompt.md").resolve() and args.summary_type != "auto":
             p.error("--summary-type нельзя сочетать со своим --summary-prompt-file")
         provider_endpoint(args.lm_url, args.provider)
-    exports_requested = args.pptx or args.pdf or args.obsidian
-    if exports_requested and not args.reuse_transcript:
-        args.slides = True
     if args.paragraph_seconds <= 0 or args.timestamp_interval <= 0:
         p.error("paragraph-seconds и timestamp-interval должны быть положительными")
-    if has_video and (args.sample_interval <= 0 or args.settle < 0 or not 0 < args.scene_threshold < 1
+    if args.slides and (args.sample_interval <= 0 or args.settle < 0 or not 0 < args.scene_threshold < 1
                       or args.min_slide_interval < 0 or args.speech_window <= 0 or args.vision_max_tokens < 1):
         p.error("Нужны sample-interval > 0, settle >= 0, 0 < scene-threshold < 1, "
                 "min-slide-interval >= 0, speech-window > 0 и vision-max-tokens > 0")
@@ -919,7 +970,7 @@ def main():
         p.error("--num-speakers требует --speakers и положительное число")
     if args.slides and not has_video:
         p.error("Для --slides нужна видеодорожка, обложка аудиофайла не подходит")
-    if args.slides and args.slides_mode == "vision":
+    if needs_vision:
         if not args.vision_model:
             p.error("Для vision укажите --vision-model")
         provider_endpoint(args.lm_url, args.provider)

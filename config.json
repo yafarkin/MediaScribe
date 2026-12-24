@@ -26,7 +26,7 @@
     "reasoning": "off"
   },
   "text": {
-    "output_language": "ru",
+    "output_language": null,
     "timestamps": "segment",
     "paragraph_seconds": 45,
     "timestamp_interval": 60
@@ -51,7 +51,7 @@
     "summary_file": null
   },
   "summary": {
-    "enabled": true,
+    "enabled": false,
     "list_models": false,
     "prompt_file": "summary-prompt.md",
     "type": "auto",

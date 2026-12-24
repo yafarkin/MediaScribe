@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 import io
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import MagicMock, patch
 
 import transcribe as app
@@ -82,6 +82,46 @@ class TranscriptTests(unittest.TestCase):
         with patch.object(app, "model_info", side_effect=RuntimeError("Модель missing не найдена")):
             with self.assertRaisesRegex(RuntimeError, "не найдена"):
                 app.preflight(args)
+
+    def test_brief_and_full_help_keep_advanced_options_available(self):
+        brief = app.parser().format_help()
+        self.assertIn("--help-all", brief)
+        self.assertIn("--speakers", brief)
+        self.assertNotIn("--vision-max-tokens", brief)
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as exit_status:
+            app.parser().parse_args(["--help-all"])
+        self.assertEqual(exit_status.exception.code, 0)
+        for action in app.parser()._actions:
+            for flag in action.option_strings:
+                self.assertIn(flag, output.getvalue())
+        args = app.parser().parse_args(["video.mov", "--slides", "--vision-max-tokens", "300"])
+        self.assertEqual(args.vision_max_tokens, 300)
+
+    def test_video_path_only_is_local_and_reuses_previous_local_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "Тест видео.mov"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=32x32",
+                            "-f", "lavfi", "-i", "anullsrc", "-t", "1", "-c:v", "mpeg4", str(source)],
+                           check=True)
+            raw = {"backend": "gigaam", "language": None,
+                   "segments": [{"start": 0, "end": 1, "text": "Test.", "words": []}]}
+            argv = ["transcribe.py", str(source)]
+            with patch.object(app, "available_asr", return_value=["gigaam"]), \
+                    patch.object(app, "speech_model", return_value=("gigaam", Path(tmp))), \
+                    patch.object(app.importlib.util, "find_spec", return_value=True), \
+                    patch.object(app, "provider_endpoint", side_effect=AssertionError("provider")), \
+                    patch.object(app, "model_info", side_effect=AssertionError("LM Studio")), \
+                    patch.object(app, "recognize", return_value=raw) as recognize:
+                with patch("sys.argv", argv):
+                    app.main()
+                with patch("sys.argv", argv + ["--no-summarize", "--output-language", ""]):
+                    app.main()
+                recognize.assert_called_once()
+                folder = source.with_suffix("")
+                self.assertEqual({f.name for f in folder.iterdir()},
+                                 {"transcript.json", "transcript.md", "raw-transcript.json"})
+                self.assertIn("Test.", (folder / "transcript.md").read_text(encoding="utf-8"))
 
     def test_audio_with_cover_defaults_to_whisper_only(self):
         with tempfile.TemporaryDirectory() as tmp:
