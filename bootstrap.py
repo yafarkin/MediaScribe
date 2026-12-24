@@ -44,9 +44,9 @@ def check_media(interactive, python):
         print("FFmpeg и ffprobe найдены.")
         return True
     print("Не найдены", ", ".join(missing))
-    if interactive and confirm("Скачать ffmpeg и ffprobe в .cache/ffmpeg проекта?"):
+    if interactive and confirm("Скачать ffmpeg и ffprobe в .runtime/ffmpeg проекта?"):
         subprocess.run([str(python), "-m", "pip", "install", "--only-binary=:all:", "--no-deps",
-                        "--target", ".cache/ffmpeg", "--upgrade", "ffmpeg-binaries-compat==1.1.0"], check=True)
+                        "--target", ".runtime/ffmpeg", "--upgrade", "ffmpeg-binaries-compat==1.1.0"], check=True)
         return check_media(False, python)
     print("Установите FFmpeg или повторите настройку. https://ffmpeg.org/download.html")
     return False
@@ -60,10 +60,11 @@ def model_ready(name):
 
 
 def setup(asr, speakers, interactive):
-    env = Path(".cache/gigaam-env" if asr == "gigaam" else ".venv")
+    engines = ["whisper", "gigaam"] if asr == "both" else [asr]
+    env = Path(".venv")
     python = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     print(f"Проверка {asr} ({env})", flush=True)
-    ready = model_ready(asr)
+    missing = [name for name in engines if not model_ready(name)]
     voices = not speakers or model_ready("speakers")
     if not python.is_file():
         print(f"Нет окружения {env}")
@@ -77,7 +78,7 @@ def setup(asr, speakers, interactive):
             subprocess.run(["sudo", "apt-get", "install", package], check=True)
             subprocess.run(create, check=True)
     files = ["requirements.txt"]
-    if asr == "gigaam":
+    if "gigaam" in engines:
         files.append("requirements-gigaam.txt")
     if speakers:
         files.append("requirements-speakers.txt")
@@ -89,18 +90,26 @@ def setup(asr, speakers, interactive):
         subprocess.run([str(python), "-m", "pip", "install",
                         *[arg for f in files for arg in ("-r", f)]], check=True)
         subprocess.run(probe, check=True)
+    if subprocess.run([str(python), "-m", "pip", "check"]).returncode:
+        print(f"Конфликт зависимостей в {env}. Проверьте сообщения pip check.")
+        return False
     print("Зависимости установлены.", flush=True)
     media = check_media(interactive, python)
-    if not ready and interactive and confirm(f"Скачать модель {asr}?"):
-        subprocess.run([str(python), "prepare.py", "--asr", asr], check=True)
-        ready = model_ready(asr)
+    ready = True
+    for name in missing:
+        if interactive and confirm(f"Скачать модель {name}?"):
+            subprocess.run([str(python), "prepare.py", "--asr", name], check=True)
+            ready = model_ready(name) and ready
+        else:
+            ready = False
     if not voices and interactive:
         print("Для pyannote нужны принятые условия на Hugging Face и HF_TOKEN.")
         if os.getenv("HF_TOKEN") and confirm("Скачать модель голосов?"):
             subprocess.run([str(python), "prepare.py", "--speakers-only"], check=True)
             voices = model_ready("speakers")
     if ready and voices and media:
-        print(f'Запуск: {python} transcribe.py "запись.mp3" --asr {asr}' + (" --speakers" if speakers else ""))
+        for name in engines:
+            print(f'Запуск: {python} transcribe.py "запись.mp3" --asr {name}' + (" --speakers" if speakers else ""))
     return ready and voices and media
 
 
@@ -127,9 +136,7 @@ def main():
         if not choice:
             parser.error("Выберите 1, 2 или 3")
     speakers = args.speakers or (interactive and confirm("Нужно разделение голосов через pyannote?"))
-    ok = True
-    for name in (["whisper", "gigaam"] if choice == "both" else [choice]):
-        ok = setup(name, speakers, interactive) and ok
+    ok = setup(choice, speakers, interactive)
     print("Всё готово." if ok else "Настройка не завершена. Запустите установщик повторно.")
     return int(not ok)
 

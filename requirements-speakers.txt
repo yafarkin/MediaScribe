@@ -1,2 +1,1 @@
--r requirements.txt
 pyannote.audio>=4,<5

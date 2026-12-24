@@ -44,23 +44,33 @@ cd MediaScribe
 
 Начать можно без Python, FFmpeg, Homebrew и winget. Нужны интернет и право записи в папку проекта. Для загрузки Python на macOS и Linux используются `curl` или `wget`, `tar` и `shasum` или `sha256sum`. В Windows используется встроенный PowerShell. Скрипт запрашивает подтверждение перед установкой.
 
-1. Установщик ищет Python 3.11 или 3.12 с `venv` и `ensurepip`. Если подходящей версии нет, он предлагает скачать [uv](https://github.com/astral-sh/uv/releases/tag/0.9.26), проверяет SHA-256 архива и устанавливает [Python 3.12](https://docs.astral.sh/uv/guides/install-python/) в `.cache/python`.
+1. Установщик ищет Python 3.11 или 3.12 с `venv` и `ensurepip`. Если подходящей версии нет, он предлагает скачать [uv](https://github.com/astral-sh/uv/releases/tag/0.9.26), проверяет SHA-256 архива и устанавливает [Python 3.12](https://docs.astral.sh/uv/guides/install-python/) в `.runtime/python`.
 2. Выберите Whisper, GigaAM или обе модели. Укажите, нужно ли разделение голосов.
-3. Скрипт проверит окружения, предложит создать недостающие и установить Python-пакеты. Если в PATH нет FFmpeg или ffprobe, он предложит [локальную сборку](https://pypi.org/project/ffmpeg-binaries-compat/1.1.0/) в `.cache/ffmpeg`. MediaScribe находит её сам.
+3. Скрипт создаст или обновит единственное окружение проекта `.venv` и установит в него пакеты для выбранных моделей. Если в PATH нет FFmpeg или ffprobe, он предложит [локальную сборку](https://pypi.org/project/ffmpeg-binaries-compat/1.1.0/) в `.runtime/ffmpeg`. MediaScribe находит её сам.
 4. Установщик проверит наличие файлов моделей и предложит скачать недостающие в `models/`. Для Whisper large-v3 потребуется около 3 ГБ, для GigaAM около 1,6 ГБ, плюс место для зависимостей. В конце появится команда запуска.
 
-Автоматическая установка рассчитана на macOS с Apple Silicon или Intel, Linux x86-64 с glibc и Windows x64. На других платформах может понадобиться ручная установка [FFmpeg](https://ffmpeg.org/download.html) или Python. Сохраните папку `.cache`, в ней могут находиться интерпретатор и окружение GigaAM.
+Автоматическая установка рассчитана на macOS с Apple Silicon или Intel, Linux x86-64 с glibc и Windows x64. На других платформах может понадобиться ручная установка [FFmpeg](https://ffmpeg.org/download.html) или Python.
 
 Повторный запуск проверяет, что осталось установить. Для проверки без скачиваний и вопросов используйте `./setup.sh --check --asr both` или `.\setup.bat --check --asr both`. Код выхода 0 означает, что проверка пройдена. Можно указать `--asr whisper` (по умолчанию при проверке), `--asr gigaam` и добавить `--speakers`. Для загрузки pyannote заранее примите условия и задайте `HF_TOKEN` по инструкции в разделе «Несколько голосов».
 
-Окружения изолированы. Выбор модели при установке не меняет `config.json`. Примеры для уже настроенной системы
+Все модели работают в одном окружении. Чтобы добавить обе модели и разделение голосов к текущей установке, выполните `./setup.sh --asr both --speakers` или `.\setup.bat --asr both --speakers`. Уже скачанные веса сохранятся.
 
-| Система | Whisper | GigaAM |
-| --- | --- | --- |
-| macOS, Linux | `.venv/bin/python transcribe.py "запись.mp3" --asr whisper` | `.cache/gigaam-env/bin/python transcribe.py "запись.mp3" --asr gigaam --language ru` |
-| Windows | `.\.venv\Scripts\python.exe transcribe.py "запись.mp3" --asr whisper` | `.\.cache\gigaam-env\Scripts\python.exe transcribe.py "запись.mp3" --asr gigaam --language ru` |
+| Папка | Содержимое |
+| --- | --- |
+| `.venv/` | Python-пакеты Whisper, GigaAM, pyannote и остальных компонентов проекта |
+| `models/` | Веса моделей, токенизаторы и последний выбор распознавателя |
+| `.runtime/` | Локальные Python и FFmpeg, если они потребовались при установке |
+| `.cache/` | Временные файлы и кэш загрузок |
 
-Для сравнения моделей на одной записи добавьте ко второй команде `--output-root output/gigaam`. Дальнейшие примеры с `python` предполагают, что соответствующее окружение активировано. Для перевода, конспекта и проверки слайдов через нейросеть отдельно настройте выбранного провайдера.
+После настройки можно сразу запустить распознавание из папки проекта. Если команда `python` доступна в терминале, `transcribe.py` сам использует `.venv` проекта для обеих моделей. Активировать окружение вручную для этой команды не нужно.
+
+```bash
+python transcribe.py "videos/Обсуждение.m4a" --speakers --asr gigaam
+```
+
+Если в терминале нет команды `python`, используйте `.venv/bin/python` в macOS и Linux или `.\.venv\Scripts\python.exe` в Windows. Для ручной установки пакетов через pip активируйте окружение командой `source .venv/bin/activate` или `.\.venv\Scripts\Activate.ps1` в PowerShell.
+
+Для перевода, конспекта и проверки слайдов через нейросеть отдельно настройте выбранного провайдера.
 
 ## Автоматический выбор модели
 
@@ -71,7 +81,7 @@ cd MediaScribe
 - Если готовых моделей нет, запустите установщик.
 - При продолжении прерванной записи используется модель этой записи. Повторное использование готового текста не меняет историю.
 
-Например, если установлены обе модели, можно работать из одного окружения. Скрипт сам переключится на нужное окружение проекта перед распознаванием.
+Если установлены обе модели, меняйте распознаватель параметром `--asr` в том же терминале.
 
 ```bash
 python transcribe.py "первая.mp3" --asr gigaam
@@ -102,11 +112,12 @@ python prepare.py
 
 [Модель GigaAM](https://huggingface.co/ai-sage/GigaAM-Multilingual-v2) поддерживает 21 язык. Она разбивает длинные записи по паузам, расставляет пунктуацию и сохраняет таймкоды слов. На Mac используется CPU. Для NVIDIA с совместимой сборкой PyTorch можно указать `--device cuda`.
 
-Для отдельной установки на macOS или Linux с Python 3.11 и FFmpeg выполните из папки проекта
+Во время распознавания GigaAM показывает процент, количество обработанных секунд, прошедшее время и оценку оставшегося времени. Шкала обновляется после каждой группы фрагментов речи. Пропущенные паузы учитываются в конце блока, поэтому процент может вырасти скачком. При продолжении длинной записи шкала начинается с последнего сохранённого блока.
+
+Для ручной установки GigaAM в существующую `.venv` на macOS или Linux выполните из папки проекта
 
 ```bash
-python3 -m venv .cache/gigaam-env
-source .cache/gigaam-env/bin/activate
+source .venv/bin/activate
 python -m pip install -r requirements-gigaam.txt
 python prepare.py --asr gigaam
 python transcribe.py "запись.mp3" --asr gigaam --language ru --output-root output/gigaam
@@ -258,7 +269,6 @@ python transcribe.py --help
 ```
 
 ```bash
-source .venv/bin/activate
 python transcribe.py "/путь/Лекция 01.mp4"
 ```
 
@@ -593,15 +603,16 @@ python summarize.py "/путь/Лекция 01/transcript.md" \
 
 Для настоящего разделения используется закрытая модель [pyannote Community-1](https://huggingface.co/pyannote/speaker-diarization-community-1). Нужен бесплатный аккаунт Hugging Face и доступ к этой модели. Выполните подготовку в таком порядке:
 
-1. Установите дополнительные зависимости командой `python -m pip install -r requirements-speakers.txt`.
-2. Войдите в Hugging Face, откройте [страницу модели](https://huggingface.co/pyannote/speaker-diarization-community-1) и примите условия использования. Если Hugging Face требует отдельного одобрения, дождитесь его.
-3. Создайте токен с правом чтения на [странице токенов](https://huggingface.co/settings/tokens).
-4. На macOS или Linux выполните `export HF_TOKEN="hf_..."`, затем `python prepare.py --speakers-only`. Подставьте свой токен. Не сохраняйте его в `config.json` или Git.
+1. Если веса ещё не скачаны, примите условия на [странице модели](https://huggingface.co/pyannote/speaker-diarization-community-1) и создайте [токен чтения](https://huggingface.co/settings/tokens). Задайте его в текущем терминале через `export HF_TOKEN="hf_..."` на macOS или Linux либо `$env:HF_TOKEN="hf_..."` в PowerShell. Не сохраняйте токен в Git. Для уже скачанных весов токен не нужен.
+2. Из папки проекта запустите установщик для выбранной модели. Для GigaAM на macOS или Linux выполните `./setup.sh --asr gigaam --speakers`, в Windows — `.\setup.bat --asr gigaam --speakers`. Для Whisper замените `gigaam` на `whisper`. Для обеих моделей укажите `both`.
+3. Для проверки добавьте к команде установщика `--check`. Он проверит пакеты, их совместимость через `pip check` и наличие файлов модели.
 
-После скачивания включите `transcription.speakers: true` или добавьте `--speakers`:
+Установщик подбирает зависимости распознавания и разделения голосов вместе в `.venv`. При ручной установке сначала активируйте это окружение, чтобы не изменить пакеты общего Python.
+
+Для аудио укажите `--speakers` явно. Например, для GigaAM на macOS или Linux выполните
 
 ```bash
-python transcribe.py "/путь/Обсуждение.mp4" --speakers
+.venv/bin/python transcribe.py "Обсуждение.mp3" --asr gigaam --speakers
 ```
 
 Ошибка `GatedRepoError` или HTTP 401 при скачивании означает, что токен не передан, условия модели не приняты или доступ ещё не выдан. Проверьте доступ на странице модели под той же учётной записью, для которой создан токен.
@@ -637,7 +648,7 @@ python -m unittest discover -s tests -v
 
 ## Файлы проекта и Git
 
-В Git входят Python-скрипты, `config.json`, базовый промпт и профили, зависимости, инструкция и проверки. Файл `config.local.json` исключён из Git и подходит для локальных настроек. Окружение `.venv`, скачанные модели `models/` и `model/`, кэш, папки `video/`, `videos/`, `audio/`, `audios/`, `output/`, `obsidian/`, файлы `.pptx`, `.pdf` и распространённые форматы медиа также исключены через `.gitignore`. Складывайте исходные записи и результаты в эти папки либо вне проекта, чтобы они не попадали в коммиты.
+В Git входят Python-скрипты, `config.json`, базовый промпт и профили, зависимости, инструкция и проверки. Файл `config.local.json` исключён из Git и подходит для локальных настроек. Окружение `.venv`, локальные программы `.runtime/`, скачанные модели `models/` и `model/`, кэш, папки `video/`, `videos/`, `audio/`, `audios/`, `output/`, `obsidian/`, файлы `.pptx`, `.pdf` и распространённые форматы медиа также исключены через `.gitignore`. Складывайте исходные записи и результаты в эти папки либо вне проекта, чтобы они не попадали в коммиты.
 
 Используются [MLX Whisper](https://github.com/ml-explore/mlx-examples/tree/main/whisper), [pyannote Community-1](https://huggingface.co/pyannote/speaker-diarization-community-1), [совместимый API LM Studio](https://lmstudio.ai/docs/developer/openai-compat), [нативный API LM Studio](https://lmstudio.ai/docs/developer/rest/chat), [OpenAI-совместимый API Ollama](https://docs.ollama.com/api/openai-compatibility), [OpenAI Chat Completions](https://platform.openai.com/docs/api-reference/chat) и [Claude Messages](https://docs.anthropic.com/en/api/messages).
 

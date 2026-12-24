@@ -3,15 +3,13 @@ setlocal
 cd /d "%~dp0"
 chcp 65001 >nul
 set PYTHONUTF8=1
-set "UV_PYTHON_INSTALL_DIR=%CD%\.cache\python"
+set "UV_PYTHON_INSTALL_DIR=%CD%\.runtime\python"
 set "UV_CACHE_DIR=%CD%\.cache\uv-cache"
 set "PROBE=import sys, venv, ensurepip; sys.exit(sys.version_info[:2] not in [(3,11),(3,12)])"
-for %%P in (".venv\Scripts\python.exe" ".cache\gigaam-env\Scripts\python.exe") do (
-    if exist "%%~P" (
-        "%%~P" -c "%PROBE%" >nul 2>&1 && set "PY=%%~P" && goto run
-    )
+if exist ".venv\Scripts\python.exe" (
+    ".venv\Scripts\python.exe" -c "%PROBE%" >nul 2>&1 && set "PY=.venv\Scripts\python.exe" && goto run
 )
-for /d %%D in (".cache\python\cpython-3.12*") do (
+for /d %%D in (".runtime\python\cpython-3.12*") do (
     if exist "%%~D\python.exe" (
         "%%~D\python.exe" -c "%PROBE%" >nul 2>&1 && set "PY=%%~D\python.exe" && goto run
     )
@@ -23,7 +21,7 @@ for /f "delims=" %%P in ('where python.exe 2^>nul ^| findstr /i /v "WindowsApps"
 )
 echo Python 3.11 or 3.12 with venv and ensurepip required.
 for %%A in (%*) do if /i "%%~A"=="--check" exit /b 1
-choice /m "Download uv and Python 3.12 into the project .cache folder"
+choice /m "Download uv to install Python 3.12 in the project .runtime folder"
 if errorlevel 2 exit /b 1
 set "UV_ARCH=x86_64"
 set "UV_HASH=eb02fd95d8e0eed462b4a67ecdd320d865b38c560bffcda9a0b87ec944bdf036"

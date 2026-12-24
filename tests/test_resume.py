@@ -80,7 +80,7 @@ class ResumeTests(unittest.TestCase):
                 resume.validate_run(resume.read_run(folder, {}), args, "key")
 
     def test_setup_installs_missing_components_in_order(self):
-        with patch.object(bootstrap, "model_ready", side_effect=[False, True]), \
+        with patch.object(bootstrap, "model_ready", side_effect=[False, False, True, True, True]), \
                 patch.object(bootstrap, "confirm", return_value=True), \
                 patch.object(bootstrap, "configure_media_path"), \
                 patch.object(bootstrap.shutil, "which", side_effect=[None, None, "ffmpeg", "ffprobe"]), \
@@ -91,9 +91,16 @@ class ResumeTests(unittest.TestCase):
                     "requirements-gigaam.txt" in c.args[0] and "install" in c.args[0] for c in run.call_args_list)
                 return app.subprocess.CompletedProcess(command, int(failed_probe))
             run.side_effect = execute
-            self.assertTrue(bootstrap.setup("gigaam", False, True))
+            self.assertTrue(bootstrap.setup("both", True, True))
             commands = [call.args[0] for call in run.call_args_list]
-            self.assertIn("venv", commands[0])
+            self.assertEqual(commands[0][1:], ["-m", "venv", ".venv"])
+            self.assertEqual(len([c for c in commands if "--probe" in c]), 2)
+            self.assertEqual({c[0] for c in commands[1:] if c[0] not in ("ffmpeg", "ffprobe")},
+                             {str(Path(".venv") / ("Scripts/python.exe" if app.os.name == "nt" else "bin/python"))})
+            self.assertEqual(commands[-2][1:], ["prepare.py", "--asr", "whisper"])
+            install = next(c for c in commands if "install" in c and "requirements-gigaam.txt" in c)
+            self.assertIn("requirements-speakers.txt", install)
+            self.assertTrue(any(c[-2:] == ["pip", "check"] for c in commands))
             self.assertTrue(any("ffmpeg-binaries-compat==1.1.0" in c for c in commands))
             self.assertEqual(commands[-1][1:], ["prepare.py", "--asr", "gigaam"])
 

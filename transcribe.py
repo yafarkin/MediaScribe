@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import ExitStack
 import gc
 import importlib.util
 import json
@@ -99,16 +100,6 @@ def remember_asr(name):
         print(f"Не удалось сохранить выбор модели: {error}", file=sys.stderr)
 
 
-def use_project_environment(asr):
-    env = ROOT / (".cache/gigaam-env" if asr == "gigaam" else ".venv")
-    python = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    if python.is_file() and Path(sys.prefix).resolve() != env.resolve():
-        command = [str(python), str(ROOT / "transcribe.py"), *sys.argv[1:]]
-        if os.name == "nt":
-            sys.exit(subprocess.call(command))
-        os.execv(str(python), command)
-
-
 def configure_offline():
     # Set before importing recognition libraries. Speech recognition stays offline.
     os.environ["HF_HUB_OFFLINE"] = "1"
@@ -143,7 +134,7 @@ def run(command):
 
 
 def configure_media_path():
-    local = ROOT / ".cache/ffmpeg/ffmpeg_binaries/binaries"
+    local = ROOT / ".runtime/ffmpeg/ffmpeg_binaries/binaries"
     if os.name == "nt":
         local /= "bin"
     if local.is_dir() and str(local) not in os.environ.get("PATH", "").split(os.pathsep):
@@ -177,7 +168,9 @@ def speech_model(args):
     return backend, model
 
 
-def gigaam_segments(wav, model, args):
+def gigaam_segments(wav, model, args, progress=None):
+    if progress is not None:
+        progress.set_description("GigaAM · загрузка модели")
     if sys.platform == "darwin" and args.device == "cpu":
         import torch
         # oneDNN can fail to create RNN primitives on Apple Silicon.
@@ -189,9 +182,27 @@ def gigaam_segments(wav, model, args):
         str(model), local_files_only=True, trust_remote_code=True,
         device=args.device, fp16_encoder=args.device == "cuda",
     ).eval()
-    result = recognizer.transcribe_longform(
-        str(wav), language=args.language, word_timestamps=True, fr_batch_size=2,
-    )
+    # The pinned longform API has no callback. Count the unpadded 16 kHz
+    # samples only after both heads have decoded a batch successfully.
+    if progress is not None:
+        progress.set_description("GigaAM · поиск речи")
+        decode = recognizer.model._decode
+
+        def decode_batch(encoded, lengths, wav_lengths, *params, **kwargs):
+            result = decode(encoded, lengths, wav_lengths, *params, **kwargs)
+            progress.set_description("GigaAM · распознавание", refresh=False)
+            seconds = wav_lengths.sum().item() / 16000
+            progress.update(min(seconds, progress.total - progress.n))
+            return result
+
+        recognizer.model._decode = decode_batch
+    try:
+        result = recognizer.transcribe_longform(
+            str(wav), language=args.language, word_timestamps=True, fr_batch_size=2,
+        )
+    finally:
+        if progress is not None:
+            del recognizer.model._decode
     # GigaAM strips whitespace from words. Speaker grouping joins them verbatim.
     return [{"start": s.start, "end": s.end, "text": s.text,
              "words": [{"start": float(w.start), "end": float(w.end),
@@ -200,11 +211,11 @@ def gigaam_segments(wav, model, args):
             for s in result["e2e"].segments]
 
 
-def recognize(wav, args):
+def recognize(wav, args, progress=None):
     backend, model = speech_model(args)
     language = None if args.language == "auto" else args.language
     if backend == "gigaam":
-        segments = gigaam_segments(wav, model, args)
+        segments = gigaam_segments(wav, model, args, progress)
         detected = language  # The auto mode does not report a language code.
     elif backend == "mlx":
         import mlx_whisper
@@ -244,22 +255,38 @@ def recognize(wav, args):
 def recognize_recording(wav, args, destination, fingerprint, key, block_seconds=600):
     """Checkpoint long recordings at quiet boundaries in the 16 kHz mono PCM."""
     checkpoint = destination / "recognition.parts.json"
-    with wave.open(str(wav), "rb") as audio:
+    with wave.open(str(wav), "rb") as audio, ExitStack() as stack:
         rate, total = audio.getframerate(), audio.getnframes()
         block = block_seconds * rate
-        if total <= block:
-            return recognize(wav, args)
-        import numpy as np
-
         start = 0
         raw = None
-        if checkpoint.exists():
+        if total > block and checkpoint.exists():
             saved = resume.read_json(checkpoint)
             if saved["source"] != fingerprint or saved["settings_key"] != key:
                 raise RuntimeError("Запись или настройки распознавания изменились. Выберите другой --output-root.")
             start, raw = saved["frame"], saved["raw"]
             if not isinstance(start, int) or not 0 < start <= total or not isinstance(raw.get("segments"), list):
                 raise RuntimeError("Некорректная позиция в recognition.parts.json")
+        progress = None
+        if getattr(args, "asr", None) == "gigaam":
+            from tqdm import tqdm
+            progress = stack.enter_context(tqdm(
+                total=total / rate, initial=start / rate, unit="с", dynamic_ncols=True,
+                desc="GigaAM", bar_format="{l_bar}{bar}| {n:.1f}/{total:.1f} с [{elapsed}<{remaining}]",
+            ))
+
+        def process(path, end):
+            if progress is None:
+                return recognize(path, args)
+            result = recognize(path, args, progress)
+            # VAD omits pauses. Advance past them at the completed block boundary.
+            progress.set_description("GigaAM · распознавание", refresh=False)
+            progress.update(max(0, end / rate - progress.n))
+            return result
+
+        if total <= block:
+            return process(wav, total)
+        import numpy as np
         part = wav.with_name("part.wav")
         while start < total:
             end = min(total, start + block)
@@ -276,8 +303,9 @@ def recognize_recording(wav, args, destination, fingerprint, key, block_seconds=
             with wave.open(str(part), "wb") as out:
                 out.setparams(audio.getparams())
                 out.writeframes(audio.readframes(end - start))
-            print(f"Распознавание {stamp(start / rate)} – {stamp(end / rate)}", flush=True)
-            result = recognize(part, args)
+            if progress is None:
+                print(f"Распознавание {stamp(start / rate)} – {stamp(end / rate)}", flush=True)
+            result = process(part, end)
             if raw is None:
                 raw = dict(result, segments=[])
             for segment in result["segments"]:
@@ -288,6 +316,11 @@ def recognize_recording(wav, args, destination, fingerprint, key, block_seconds=
             start = end
             write_json(checkpoint, {"source": fingerprint, "settings_key": key, "frame": start, "raw": raw})
         return raw
+
+
+def setup_command(args):
+    script = r".\setup.bat" if os.name == "nt" else "./setup.sh"
+    return f"{script} --asr {args.asr}" + (" --speakers" if args.speakers else "")
 
 
 def preflight(args):
@@ -305,15 +338,17 @@ def preflight(args):
     if args.pdf:
         requirements.append("reportlab")
     if args.speakers:
-        requirements.append("pyannote")
+        requirements.append("pyannote.audio")
         if not Path(args.speaker_model or ROOT / "models" / "speakers").is_dir():
-            raise RuntimeError("Нет модели голосов. Сначала запустите python prepare.py --speakers.")
+            raise RuntimeError(f"Нет модели голосов. Из папки проекта запустите {setup_command(args)}")
     for module in requirements:
-        if importlib.util.find_spec(module) is None:
-            file = "requirements-speakers.txt" if args.speakers else "requirements.txt"
-            if module in GIGAAM_MODULES:
-                file = "requirements-gigaam.txt"
-            raise RuntimeError(f"Не установлен {module}. Выполните python -m pip install -r {file}")
+        try:
+            installed = importlib.util.find_spec(module) is not None
+        except ModuleNotFoundError:
+            installed = False
+        if not installed:
+            raise RuntimeError(f"Не установлен {module} в {sys.executable}. "
+                               f"Из папки проекта запустите {setup_command(args)}")
     llm_models = []
     if args.output_language and not getattr(args, "skip_translation", False):
         llm_models.append(args.translation_model)
@@ -942,7 +977,6 @@ def main():
         from export_pdf import find_font
         find_font(args.pdf_font_file)
     if raw is None:
-        use_project_environment(args.asr)
         print(f"Модель распознавания: {args.asr}", flush=True)
     preflight(pending)
     destination.mkdir(parents=True, exist_ok=not args.reuse_transcript)
@@ -1057,8 +1091,23 @@ def main():
         export_obsidian(destination)
 
 
+def use_project_python():
+    """Run the CLI in the same environment that setup checked."""
+    env = ROOT / ".venv"
+    python = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if Path(sys.prefix).resolve() == env.resolve() or not python.is_file():
+        return
+    if not (env / "pyvenv.cfg").is_file() or Path(sys.executable) == python:
+        raise RuntimeError("Не удалось активировать .venv. Проверьте окружение через setup.sh или setup.bat.")
+    command = [str(python), str(ROOT / "transcribe.py"), *sys.argv[1:]]
+    if os.name == "nt":
+        sys.exit(subprocess.call(command))
+    os.execv(str(python), command)
+
+
 if __name__ == "__main__":
     try:
+        use_project_python()
         main()
     except KeyboardInterrupt:
         print("\nОстановлено пользователем.", file=sys.stderr)

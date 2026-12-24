@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-for python in .venv/bin/python .cache/gigaam-env/bin/python .cache/python/cpython-3.12*/bin/python3 python3.12 python3.11 python3; do
+for python in .venv/bin/python .runtime/python/cpython-3.12*/bin/python3 python3.12 python3.11 python3; do
     # Avoid triggering the macOS developer tools installer on a fresh machine.
     if [ "$(uname -s)" = Darwin ] && [ "$(command -v "$python" || true)" = /usr/bin/python3 ] && ! xcode-select -p >/dev/null 2>&1; then
         continue
@@ -14,7 +14,7 @@ echo "Не найден Python 3.11/3.12 с venv и ensurepip."
 for arg in "$@"; do
     [ "$arg" != "--check" ] || exit 1
 done
-printf 'Скачать uv и Python 3.12 в .cache проекта? [y/N] '
+printf 'Скачать uv для установки Python 3.12 в .runtime проекта? [y/N] '
 read -r reply
 case "$reply" in y|Y|д|Д|yes|да) ;; *) exit 1 ;; esac
 case "$(uname -s)-$(uname -m)" in
@@ -41,7 +41,7 @@ else
     echo "$hash  $temp/uv.tar.gz" | shasum -a 256 -c -
 fi
 tar -xzf "$temp/uv.tar.gz" -C "$temp" "uv-$target/uv"
-export UV_PYTHON_INSTALL_DIR="$PWD/.cache/python" UV_CACHE_DIR="$PWD/.cache/uv-cache"
+export UV_PYTHON_INSTALL_DIR="$PWD/.runtime/python" UV_CACHE_DIR="$PWD/.cache/uv-cache"
 uv="$temp/uv-$target/uv"
 "$uv" python install 3.12 --no-bin
 python=$("$uv" python find --managed-python 3.12)

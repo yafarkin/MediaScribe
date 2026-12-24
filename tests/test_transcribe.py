@@ -14,9 +14,34 @@ import transcribe as app
 
 class TranscriptTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.object(app, "use_project_environment"))
         self.enterContext(patch.object(app, "remember_asr"))
         self.enterContext(patch.object(app, "available_asr", return_value=["whisper"]))
+
+    def test_cli_uses_setup_environment_and_preserves_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = root / ".venv"
+            python = env / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+            python.parent.mkdir(parents=True)
+            python.touch()
+            (env / "pyvenv.cfg").touch()
+            args = ["videos/Лекция 1.m4a", "--speakers", "--asr", "gigaam"]
+            with patch.object(app, "ROOT", root), patch.object(sys, "argv", ["transcribe.py", *args]), \
+                    patch.object(app.os, "execv") as execute, patch.object(subprocess, "call", return_value=0) as call:
+                command = [str(python), str(root / "transcribe.py"), *args]
+                if sys.platform == "win32":
+                    with self.assertRaises(SystemExit):
+                        app.use_project_python()
+                    call.assert_called_once_with(command)
+                else:
+                    app.use_project_python()
+                    execute.assert_called_once_with(str(python), command)
+                execute.reset_mock()
+                call.reset_mock()
+                with patch.object(sys, "prefix", str(env)):
+                    app.use_project_python()
+                execute.assert_not_called()
+                call.assert_not_called()
 
     def recognition_args(self, tmp):
         return argparse.Namespace(model=Path(tmp), language="auto", prompt="", device="cpu")
