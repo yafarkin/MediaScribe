@@ -16,6 +16,7 @@ import sys
 import tempfile
 from urllib.parse import quote
 import wave
+import resume
 from config import PROVIDERS, parse_args
 from lmstudio import (API_KEY_ENV, PROVIDER_NAMES, chat, load_model, local_endpoint, model_info,
                       provider_endpoint, validate_context_length, vision_chat)
@@ -23,6 +24,14 @@ from lmstudio import (API_KEY_ENV, PROVIDER_NAMES, chat, load_model, local_endpo
 ROOT = Path(__file__).resolve().parent
 MLX_MODEL = "mlx-community/whisper-large-v3-mlx"
 CUDA_MODEL = "Systran/faster-whisper-large-v3"
+GIGAAM_MODEL = "ai-sage/GigaAM-Multilingual-v2"
+# Pin the RNNT assets and the Python code loaded by Transformers together.
+GIGAAM_REVISION = "c21483b5e185ff32f6fb2e2c801f92f4e7fbfee8"
+GIGAAM_DIR = ROOT / "models" / "gigaam"
+GIGAAM_LANGUAGES = "auto ru en kk ky uz be fr es ba ka hy ro tk az tg de it nl pl pt tt".split()
+GIGAAM_FILES = ("config.json", "modeling_gigaam.py", "model.safetensors", "vad.safetensors",
+                "vad_config.json", "raw_tokenizer.model", "e2e_tokenizer.model")
+GIGAAM_MODULES = ("transformers", "torch", "torchaudio", "soundfile", "sentencepiece", "omegaconf")
 SPEAKER_MODEL = "pyannote/speaker-diarization-community-1"
 
 
@@ -50,6 +59,12 @@ def write_json(path, value):
     temporary.replace(path)
 
 
+def write_markdown(path, text):
+    temporary = path.with_suffix(".md.tmp")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(path)
+
+
 def run(command):
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode:
@@ -57,7 +72,16 @@ def run(command):
     return result.stdout
 
 
+def configure_media_path():
+    local = ROOT / ".cache/ffmpeg/ffmpeg_binaries/binaries"
+    if os.name == "nt":
+        local /= "bin"
+    if local.is_dir() and str(local) not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = str(local) + os.pathsep + os.environ.get("PATH", "")
+
+
 def media_info(source):
+    configure_media_path()
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             raise RuntimeError(f"Не найден {tool}. На Mac: brew install ffmpeg")
@@ -67,14 +91,52 @@ def media_info(source):
     return info
 
 
-def recognize(wav, args):
+def speech_model(args):
+    if getattr(args, "asr", "whisper") == "gigaam":
+        for name in GIGAAM_FILES:
+            if not resume.exists(GIGAAM_DIR / name):
+                raise RuntimeError(f"Нет {GIGAAM_DIR / name}. Запустите python prepare.py --asr gigaam.")
+        return "gigaam", GIGAAM_DIR
+    if args.language not in ("auto", "ru", "en"):
+        raise RuntimeError("Для Whisper доступны --language auto, ru и en. Для других языков выберите --asr gigaam.")
     backend = backend_name()
     model = args.model or ROOT / "models" / ("whisper-mlx" if backend == "mlx" else "whisper-faster")
     model = Path(model).resolve()
     if not model.is_dir():
-        raise RuntimeError(f"Нет локальной модели {model}. Сначала запустите prepare.py.")
+        raise RuntimeError(f"Нет локальной модели {model}. Сначала запустите python prepare.py.")
+    return backend, model
+
+
+def gigaam_segments(wav, model, args):
+    if sys.platform == "darwin" and args.device == "cpu":
+        import torch
+        # oneDNN can fail to create RNN primitives on Apple Silicon.
+        torch.backends.mkldnn.enabled = False
+        torch.set_num_threads(min(4, torch.get_num_threads()))
+    from transformers import AutoModel
+
+    recognizer = AutoModel.from_pretrained(
+        str(model), local_files_only=True, trust_remote_code=True,
+        device=args.device, fp16_encoder=args.device == "cuda",
+    ).eval()
+    result = recognizer.transcribe_longform(
+        str(wav), language=args.language, word_timestamps=True, fr_batch_size=2,
+    )
+    # GigaAM strips whitespace from words. Speaker grouping joins them verbatim.
+    return [{"start": s.start, "end": s.end, "text": s.text,
+             "words": [{"start": float(w.start), "end": float(w.end),
+                        "word": (" " if i else "") + w.text}
+                       for i, w in enumerate(s.words or [])]}
+            for s in result["e2e"].segments]
+
+
+def recognize(wav, args):
+    backend, model = speech_model(args)
     language = None if args.language == "auto" else args.language
-    if backend == "mlx":
+    if backend == "gigaam":
+        segments = gigaam_segments(wav, model, args)
+        detected = language  # The auto mode does not report a language code.
+    elif backend == "mlx":
         import mlx_whisper
         result = mlx_whisper.transcribe(
             str(wav), path_or_hf_repo=str(model), language=language,
@@ -109,14 +171,63 @@ def recognize(wav, args):
                           "text": s["text"], "words": s.get("words", [])} for s in segments]}
 
 
+def recognize_recording(wav, args, destination, fingerprint, key, block_seconds=600):
+    """Checkpoint long recordings at quiet boundaries in the 16 kHz mono PCM."""
+    checkpoint = destination / "recognition.parts.json"
+    with wave.open(str(wav), "rb") as audio:
+        rate, total = audio.getframerate(), audio.getnframes()
+        block = block_seconds * rate
+        if total <= block:
+            return recognize(wav, args)
+        import numpy as np
+
+        start = 0
+        raw = None
+        if checkpoint.exists():
+            saved = resume.read_json(checkpoint)
+            if saved["source"] != fingerprint or saved["settings_key"] != key:
+                raise RuntimeError("Запись или настройки распознавания изменились. Выберите другой --output-root.")
+            start, raw = saved["frame"], saved["raw"]
+            if not isinstance(start, int) or not 0 < start <= total or not isinstance(raw.get("segments"), list):
+                raise RuntimeError("Некорректная позиция в recognition.parts.json")
+        part = wav.with_name("part.wav")
+        while start < total:
+            end = min(total, start + block)
+            if end < total:
+                # Choose the quietest 200 ms near the cut, keeping a usable final chunk.
+                window = rate // 5
+                count = min(100, block // (2 * window))
+                search = end - count * window
+                audio.setpos(search)
+                samples = np.frombuffer(audio.readframes(count * window), dtype="<i2").astype(float)
+                energy = (samples.reshape(count, window) ** 2).mean(axis=1)
+                end = search + int(energy.argmin()) * window + window // 2
+            audio.setpos(start)
+            with wave.open(str(part), "wb") as out:
+                out.setparams(audio.getparams())
+                out.writeframes(audio.readframes(end - start))
+            print(f"Распознавание {stamp(start / rate)} – {stamp(end / rate)}", flush=True)
+            result = recognize(part, args)
+            if raw is None:
+                raw = dict(result, segments=[])
+            for segment in result["segments"]:
+                for entry in [segment, *(segment.get("words") or [])]:
+                    entry["start"] += start / rate
+                    entry["end"] += start / rate
+                raw["segments"].append(segment)
+            start = end
+            write_json(checkpoint, {"source": fingerprint, "settings_key": key, "frame": start, "raw": raw})
+        return raw
+
+
 def preflight(args):
     requirements = []
     if not args.reuse_transcript:
-        backend = backend_name()
-        requirements.append("mlx_whisper" if backend == "mlx" else "faster_whisper")
-        model = args.model or ROOT / "models" / ("whisper-mlx" if backend == "mlx" else "whisper-faster")
-        if not Path(model).is_dir():
-            raise RuntimeError(f"Нет локальной модели {model}. Сначала запустите python prepare.py.")
+        backend, _ = speech_model(args)
+        if backend == "gigaam":
+            requirements.extend(GIGAAM_MODULES)
+        else:
+            requirements.append("mlx_whisper" if backend == "mlx" else "faster_whisper")
     if args.slides:
         requirements.append("cv2")
     if args.pptx:
@@ -130,6 +241,8 @@ def preflight(args):
     for module in requirements:
         if importlib.util.find_spec(module) is None:
             file = "requirements-speakers.txt" if args.speakers else "requirements.txt"
+            if module in GIGAAM_MODULES:
+                file = "requirements-gigaam.txt"
             raise RuntimeError(f"Не установлен {module}. Выполните python -m pip install -r {file}")
     llm_models = []
     if args.output_language and not getattr(args, "skip_translation", False):
@@ -211,7 +324,7 @@ def speaker_for(start, end, turns):
 
 
 def utterances(segments, turns=None):
-    """Keep Whisper segments and add speaker labels only when diarization ran."""
+    """Keep speech segments and add speaker labels only when diarization ran."""
     if not turns:
         return [{"start": float(segment["start"]), "end": float(segment["end"]),
                  "speaker": "", "text": segment["text"].strip()}
@@ -255,7 +368,18 @@ def fit_translation_context(context_length, chunk_chars=None, max_tokens=None):
 
 def translate_utterances(items, language, args):
     learned = {"items": None, "chars": None}
-    completed = 0
+    checkpoint = getattr(args, "translation_checkpoint", None)
+    translated = []
+    if checkpoint and checkpoint.is_file():
+        saved = resume.read_json(checkpoint)
+        if saved.get("source") != resume.digest(items) or saved.get("language") != language:
+            raise RuntimeError("Промежуточный перевод не соответствует расшифровке.")
+        translated = saved["items"]
+    if not isinstance(translated, list) or len(translated) > len(items) or any(
+            not isinstance(row, dict) or not isinstance(row.get("text"), str) or
+            dict(row, text=items[i]["text"]) != items[i] for i, row in enumerate(translated)):
+        raise RuntimeError("Некорректные данные в translation.parts.json")
+    completed = len(translated)
 
     def show_progress():
         percent = completed * 100 // len(items)
@@ -331,8 +455,7 @@ def translate_utterances(items, language, args):
               f"разбиение на {middle} и {len(batch) - middle} реплик", flush=True)
         return translate_batch(batch[:middle]) + translate_batch(batch[middle:])
 
-    translated = []
-    index = 0
+    index = completed
     number = 1
     if items:
         show_progress()
@@ -351,6 +474,8 @@ def translate_utterances(items, language, args):
             index += 1
         print(f"Перевод: часть {number}, реплик: {len(batch)}", flush=True)
         translated.extend(translate_batch(batch))
+        if checkpoint:
+            write_json(checkpoint, {"source": resume.digest(items), "language": language, "items": translated})
         number += 1
     return translated
 
@@ -456,7 +581,9 @@ def extract_slides(source, destination, segments, args):
     slides, decisions = [], []
     previous = None
     folder = destination / "slides"
-    folder.mkdir()
+    folder.mkdir(exist_ok=True)
+    decisions_path = destination / "slide-decisions.json"
+    saved = resume.records(decisions_path, "time", "keep") if decisions_path.is_file() else []
     cap = cv2.VideoCapture(str(source))
     total = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT))) or None
     cap.release()
@@ -469,7 +596,11 @@ def extract_slides(source, destination, segments, args):
             context = " ".join(s["text"] for s in segments
                                if s["end"] >= timestamp - args.speech_window
                                and s["start"] <= timestamp + args.speech_window).strip()
-            if args.require_speech and not context:
+            if len(decisions) < len(saved) and saved[len(decisions)]["time"] != timestamp:
+                saved = saved[:len(decisions)]
+            if len(decisions) < len(saved):
+                decision = saved[len(decisions)]
+            elif args.require_speech and not context:
                 decision = {"keep": False, "reason": f"Нет речи в пределах {args.speech_window:g} секунд.",
                             "filter": "require_speech"}
             else:
@@ -480,12 +611,18 @@ def extract_slides(source, destination, segments, args):
                     decision = dict(decision, keep=False, filter="min_slide_interval",
                                     reason=f"Меньше {args.min_slide_interval:g} секунд после предыдущего кадра.")
             decisions.append({"time": timestamp, **decision})
+            if args.slides_mode == "vision" and len(decisions) > len(saved):
+                write_json(decisions_path, decisions)
             bar.set_postfix(time=stamp(timestamp), checked=len(decisions), saved=len(slides) + int(decision["keep"]))
             if not decision["keep"]:
                 continue
             relative = f"slides/{len(slides) + 1:04d}_{stamp(timestamp).replace(':', '-')}.jpg"
-            if not cv2.imwrite(str(destination / relative), frame, [cv2.IMWRITE_JPEG_QUALITY, 92]):
-                raise RuntimeError("Не удалось сохранить JPG.")
+            image = destination / relative
+            if len(decisions) > len(saved) or not resume.exists(image):
+                temporary = image.with_suffix(".tmp.jpg")
+                if not cv2.imwrite(str(temporary), frame, [cv2.IMWRITE_JPEG_QUALITY, 92]):
+                    raise RuntimeError("Не удалось сохранить JPG.")
+                temporary.replace(image)
             slides.append({"time": timestamp, "path": relative})
             previous = frame.copy()
     finally:
@@ -547,7 +684,7 @@ def markdown(title, utterance_list, slides, mode=None, timestamps="segment", par
 
 def parser():
     p = argparse.ArgumentParser(description="MediaScribe: транскрипция аудио/видео, конспект, PowerPoint, PDF и Obsidian.",
-                                epilog="Для аудиофайла по умолчанию выполняется только расшифровка Whisper. "
+                                epilog="Для аудиофайла по умолчанию выполняется только расшифровка. "
                                        "Дополнительные этапы можно запросить явно в командной строке.",
                                 formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("file", type=Path, help="Исходный аудио- или видеофайл")
@@ -557,7 +694,8 @@ def parser():
                    help="Базовый URL выбранного провайдера")
     p.add_argument("--api-key", help="Ключ API; безопаснее задать переменную окружения провайдера")
     p.add_argument("--output-root", type=Path, help="Родительская папка результата; по умолчанию рядом с исходником")
-    p.add_argument("--language", choices=["ru", "en", "auto"], default="auto", help="Язык распознавания; auto определяет язык автоматически")
+    p.add_argument("--asr", choices=["whisper", "gigaam"], default="whisper", help="Модель распознавания речи")
+    p.add_argument("--language", choices=GIGAAM_LANGUAGES, default="auto", help="Язык речи. Для Whisper доступны auto, ru, en. Для GigaAM доступен весь список")
     p.add_argument("--output-language", help="Язык перевода транскрипции и конспекта, например ru, en или de")
     p.add_argument("--translation-model", help="Текстовая модель для перевода; по умолчанию используется --summary-model")
     p.add_argument("--translation-chunk-chars", type=int, help="Примерный размер части перевода; по умолчанию подбирается под контекст модели")
@@ -566,7 +704,7 @@ def parser():
     p.add_argument("--translation-reasoning", choices=["off", "auto"], default="off", help="Режим thinking модели перевода в LM Studio")
     p.add_argument("--model", type=Path, help="Папка локальной модели Whisper")
     p.add_argument("--prompt", default="", help="Термины и имена для Whisper, без изменения расшифровки моделью LLM")
-    p.add_argument("--device", choices=["cpu", "cuda"], default="cpu", help="Для faster-whisper и pyannote; MLX всегда использует Metal")
+    p.add_argument("--device", choices=["cpu", "cuda"], default="cpu", help="Для GigaAM, faster-whisper и pyannote; MLX всегда использует Metal")
     p.add_argument("--speakers", action=argparse.BooleanOptionalAction, default=False, help="Определять нескольких говорящих через локальную pyannote")
     p.add_argument("--num-speakers", type=int, help="Известное число говорящих; требует --speakers")
     p.add_argument("--speaker-model", type=Path, help="Папка локальной модели pyannote")
@@ -627,12 +765,9 @@ def main():
         p.error("context-length должен быть положительным")
     if args.output_language:
         args.output_language = args.output_language.strip()
-        if args.reuse_transcript:
-            cached_source = args.file.expanduser().resolve()
-            cached_raw = cached_source.parent / cached_source.stem / "raw-transcript.json"
-            if cached_raw.is_file():
-                cached_language = (json.loads(cached_raw.read_text(encoding="utf-8")).get("language") or "").lower()
-                args.skip_translation = cached_language == args.output_language.lower()
+        if not args.reuse_transcript and args.asr == "gigaam" and args.language != "auto":
+            args.skip_translation = args.language == args.output_language.lower()
+    if args.output_language and not args.skip_translation:
         args.translation_model = args.translation_model or args.summary_model
         if not args.translation_model:
             p.error("Для --output-language укажите --translation-model либо --summary-model")
@@ -643,9 +778,8 @@ def main():
                 args.context_length, args.translation_chunk_chars, args.translation_max_tokens)
         except ValueError as error:
             p.error(str(error))
-        if not args.skip_translation:
-            print(f"Перевод: часть до {args.translation_chunk_chars} символов, "
-                  f"ответ до {args.translation_max_tokens} токенов", flush=True)
+        print(f"Перевод: часть до {args.translation_chunk_chars} символов, "
+              f"ответ до {args.translation_max_tokens} токенов", flush=True)
         provider_endpoint(args.lm_url, args.provider)
     if args.summarize:
         if not args.summary_model:
@@ -663,9 +797,6 @@ def main():
     exports_requested = args.pptx or args.pdf or args.obsidian
     if exports_requested and not args.reuse_transcript:
         args.slides = True
-    if args.pdf:
-        from export_pdf import find_font
-        find_font(args.pdf_font_file)
     if args.paragraph_seconds <= 0 or args.timestamp_interval <= 0:
         p.error("paragraph-seconds и timestamp-interval должны быть положительными")
     if has_video and (args.sample_interval <= 0 or args.settle < 0 or not 0 < args.scene_threshold < 1
@@ -680,28 +811,26 @@ def main():
         if not args.vision_model:
             p.error("Для vision укажите --vision-model")
         provider_endpoint(args.lm_url, args.provider)
-    preflight(args)
     parent = (args.output_root or source.parent).expanduser().resolve()
     destination = parent / source.stem
-    # Never overwrite an existing run or mix results from files with the same stem.
     cached = destination / "raw-transcript.json"
     fingerprint = {"path": str(source), "size": source.stat().st_size, "mtime_ns": source.stat().st_mtime_ns}
-    raw = None
+    key = resume.settings_key(args)
+    raw = resume.inspect_run(destination, fingerprint, args, key)
     cached_turns = None
     cached_slides = []
     cached_summary = None
+    spoken_cache = None
+    resuming = raw is not None and not args.reuse_transcript
+    if args.reuse_transcript and raw is None:
+        raise RuntimeError(f"Нет сохранённой расшифровки {cached}")
+    if raw is not None:
+        use_turns = not args.speakers if args.reuse_transcript else args.speakers
+        if use_turns and (destination / "speakers.json").is_file():
+            cached_turns = resume.records(destination / "speakers.json", "start", "end", "speaker")
+        if args.reuse_transcript and not args.slides and (destination / "slides.json").is_file():
+            cached_slides = resume.read_slides(destination)
     if args.reuse_transcript:
-        raw = json.loads(cached.read_text(encoding="utf-8"))
-        if raw.get("source") != fingerprint:
-            raise RuntimeError("Кэш относится к другому или изменившемуся исходнику.")
-        if not args.speakers and (destination / "speakers.json").is_file():
-            cached_turns = json.loads((destination / "speakers.json").read_text(encoding="utf-8"))
-        if not args.slides and (destination / "slides.json").is_file():
-            cached_slides = json.loads((destination / "slides.json").read_text(encoding="utf-8"))
-            for slide in cached_slides:
-                relative = Path(slide["path"])
-                if relative.is_absolute() or ".." in relative.parts or relative.parts[:1] != ("slides",):
-                    raise RuntimeError("Некорректный путь кадра в slides.json")
         same_language = (args.output_language or None) == (raw.get("output_language") or None)
         if args.obsidian and not args.summarize and same_language and (destination / "summary.md").is_file():
             cached_summary = (destination / "summary.md").read_text(encoding="utf-8-sig")
@@ -712,10 +841,38 @@ def main():
         destination = parent / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     if exports_requested and not args.slides and not cached_slides:
         p.error("Для экспорта нужны сохранённые слайды либо --slides для нового отбора")
-    destination.mkdir(parents=True, exist_ok=False)
+    need_speakers = args.speakers and cached_turns is None
+    need_slides = args.slides
+    transcript = destination / "transcript.md"
+    if resuming:
+        if args.slides and raw.get("slides_complete") and (destination / "slides.json").is_file():
+            cached_slides = resume.read_slides(destination)
+            need_slides = False
+        if not need_speakers and resume.exists(destination / "transcript.json"):
+            spoken_cache = resume.records(destination / "transcript.json", "start", "end", "text")
+        if resume.exists(destination / "summary.md"):
+            args.summarize = False
+        if resume.exists(destination / (source.stem + ".pptx")):
+            args.pptx = False
+        if resume.exists(destination / (source.stem + ".pdf")):
+            args.pdf = False
+        if all(resume.exists(destination / "obsidian" / name) for name in ("presentation.md", "summary.md")):
+            args.obsidian = False
+    pending = argparse.Namespace(**vars(args))
+    pending.reuse_transcript = raw is not None
+    pending.speakers = need_speakers
+    pending.slides = need_slides
+    if raw is not None and (spoken_cache is not None or
+                            (raw.get("language") or "").lower() == (args.output_language or "").lower()):
+        pending.skip_translation = True
+    if args.pdf:
+        from export_pdf import find_font
+        find_font(args.pdf_font_file)
+    preflight(pending)
+    destination.mkdir(parents=True, exist_ok=not args.reuse_transcript)
     if cached_summary is not None:
         (destination / "summary.md").write_text(cached_summary, encoding="utf-8")
-    if cached_slides:
+    if args.reuse_transcript and cached_slides:
         for slide in cached_slides:
             target = destination / slide["path"]
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -724,17 +881,18 @@ def main():
     print(f"Результат: {destination}", flush=True)
     with tempfile.TemporaryDirectory(prefix="lecture-") as temporary:
         wav = Path(temporary) / "audio.wav"
-        if raw is None or args.speakers:
+        if raw is None or need_speakers:
             print("Извлечение звука…", flush=True)
             run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(source), "-map", "0:a:0",
                  "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)])
             with wave.open(str(wav), "rb") as audio:
                 if audio.getnframes() == 0:
-                    destination.rmdir()
+                    if not any(destination.iterdir()):
+                        destination.rmdir()
                     raise RuntimeError("Аудиодорожка пуста: нет звуковых отсчётов для распознавания.")
         if raw is None:
             print("Распознавание речи…", flush=True)
-            raw = recognize(wav, args)
+            raw = recognize_recording(wav, args, destination, fingerprint, key)
             raw["source"] = fingerprint
         duration = info.get("format", {}).get("duration")
         if duration is not None:
@@ -742,40 +900,50 @@ def main():
         source_language = (raw.get("language") or "").strip().lower()
         translate = bool(args.output_language and args.output_language.strip().lower() != source_language)
         raw["output_language"] = args.output_language if translate else None
-        write_json(destination / "raw-transcript.json", raw)
-        turns = diarize(wav, args) if args.speakers else cached_turns
-        if turns is not None:
+        if not resuming:
+            raw["settings_key"] = key
+            raw["slides_complete"] = bool(cached_slides)
+            write_json(destination / "raw-transcript.json", raw)
+            (destination / "recognition.parts.json").unlink(missing_ok=True)
+        turns = diarize(wav, args) if need_speakers else cached_turns
+        if turns is not None and (need_speakers or args.reuse_transcript):
             write_json(destination / "speakers.json", turns)
         original_spoken = utterances(raw["segments"], turns)
-        spoken = original_spoken
-        transcript = destination / "transcript.md"
-        original_transcript = None
+        spoken = spoken_cache if spoken_cache is not None else original_spoken
         rendering = dict(timestamps=args.timestamps, paragraph_seconds=args.paragraph_seconds,
                          timestamp_interval=args.timestamp_interval)
-        if translate:
-            original_transcript = destination / "transcript-original.md"
+        original_transcript = destination / "transcript-original.md"
+        if translate and spoken_cache is None:
             write_json(destination / "transcript-original.json", original_spoken)
-            original_transcript.write_text(markdown(source.stem, original_spoken, [], **rendering), encoding="utf-8")
+            write_markdown(original_transcript, markdown(source.stem, original_spoken, [], **rendering))
             print(f"{PROVIDER_NAMES[args.provider]}: модель {args.translation_model}, контекст {args.context_length}", flush=True)
             args.translation_model = load_model(args.lm_url, args.translation_model, args.context_length,
                                                 timeout=args.translation_timeout, provider=args.provider,
                                                 api_key_value=args.api_key)
+            args.translation_checkpoint = destination / "translation.parts.json"
             spoken = translate_utterances(original_spoken, args.output_language, args)
-        elif args.output_language:
-            print(f"Перевод не требуется: исходный язык уже {source_language}", flush=True)
-        write_json(destination / "transcript.json", spoken)
-        transcript.write_text(markdown(source.stem, spoken, [], **rendering), encoding="utf-8")
+        if spoken_cache is None:
+            write_json(destination / "transcript.json", spoken)
+            if translate:
+                args.translation_checkpoint.unlink(missing_ok=True)
+        markdown_ready = resume.exists(transcript)
+        if need_slides and not markdown_ready:
+            write_markdown(transcript, markdown(source.stem, spoken, [], **rendering))
         gc.collect()
-        if args.slides and args.slides_mode == "vision":
+        if need_slides and args.slides_mode == "vision":
             print(f"{PROVIDER_NAMES[args.provider]}: модель {args.vision_model}, контекст {args.context_length}", flush=True)
             args.vision_model = load_model(args.lm_url, args.vision_model, args.context_length,
                                            timeout=args.summary_timeout, provider=args.provider,
                                            api_key_value=args.api_key)
-        slides = extract_slides(source, destination, raw["segments"], args) if args.slides else cached_slides
+        slides = extract_slides(source, destination, raw["segments"], args) if need_slides else cached_slides
         mode = args.slides_mode if args.slides else None
-        transcript.write_text(markdown(source.stem, spoken, slides, mode, **rendering), encoding="utf-8")
-        if original_transcript is not None:
-            original_transcript.write_text(markdown(source.stem, original_spoken, slides, mode, **rendering), encoding="utf-8")
+        if need_slides or spoken_cache is None or not markdown_ready:
+            write_markdown(transcript, markdown(source.stem, spoken, slides, mode, **rendering))
+        if translate and (need_slides or spoken_cache is None or not resume.exists(original_transcript)):
+            write_markdown(original_transcript, markdown(source.stem, original_spoken, slides, mode, **rendering))
+        if need_slides:
+            raw["slides_complete"] = True
+            write_json(destination / "raw-transcript.json", raw)
     print(f"Готово: {transcript}", flush=True)
     if args.pptx:
         from export_pptx import export_deck

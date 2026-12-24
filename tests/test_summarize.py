@@ -168,6 +168,14 @@ class SummaryTests(unittest.TestCase):
                     app.summarize("Материал лекции. " * 200, "ru", "Конспект", args, checkpoint)
             self.assertEqual(len(json.loads(checkpoint.read_text())["parts"]), 1)
 
+            with patch.object(app, "chat", return_value="Остальные части.") as chat:
+                text = "Материал лекции. " * 200
+                app.summarize(text, "ru", "Конспект", args, checkpoint)
+                self.assertEqual(chat.call_count, len(app.split_text(text, args.chunk_chars)))
+                self.assertEqual(json.loads(checkpoint.read_text())["parts"][0]["text"], "Заметки первой части.")
+                with self.assertRaisesRegex(RuntimeError, "не соответствуют"):
+                    app.summarize(text + "!", "ru", "Конспект", args, checkpoint)
+
     def test_refuses_to_overwrite_transcript_even_with_force(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "transcript.md"

@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 
+import resume
 from config import PROVIDERS, parse_args
 from lmstudio import (PROVIDER_NAMES, StreamInterruptedError, chat, list_models, load_model,
                       provider_endpoint)
@@ -150,8 +151,27 @@ def build_messages(prompt, source_excerpt, language, material, stage, output_lan
 def summarize(text, language, prompt, args, checkpoint, progress=None, on_event=None, on_plan=None,
               output_language=None, summary_type=None):
     records = []
+    saved = []
+    key = resume.digest([text, language, prompt, output_language, summary_type, args.chunk_chars,
+                         getattr(args, "requested_model", args.model), getattr(args, "provider", None),
+                         args.max_tokens, args.reasoning])
+    if checkpoint.is_file() and not getattr(args, "force", False):
+        state = resume.read_json(checkpoint)
+        if state.get("key") != key:
+            raise RuntimeError("Сохранённые части не соответствуют тексту или настройкам. "
+                               "Задайте --output либо --force в summarize.py.")
+        saved = state["parts"]
+        print(f"Сохранено частей конспекта: {len(saved)}", flush=True)
     excerpt = text[:1200]
     def generate(material, stage):
+        if len(records) < len(saved):
+            record = saved[len(records)]
+            if record["stage"] != stage or not isinstance(record["text"], str):
+                raise RuntimeError("Некорректная последовательность частей конспекта.")
+            records.append(record)
+            if progress:
+                progress()
+            return record["text"]
         if on_event:
             on_event({"type": "stage.start", "stage": stage})
         messages = build_messages(prompt, excerpt, language, material, stage, output_language)
@@ -168,7 +188,7 @@ def summarize(text, language, prompt, args, checkpoint, progress=None, on_event=
                     on_event({"type": "stage.retry", "stage": stage, "attempt": attempt + 1})
         records.append({"stage": stage, "text": result})
         # Preserve successful parts even if a later request fails.
-        write_json(checkpoint, {"model": args.model, "language": language, "summary_type": summary_type,
+        write_json(checkpoint, {"key": key, "model": args.model, "language": language, "summary_type": summary_type,
                                 "output_language": output_language, "prompt": prompt, "parts": records})
         if progress:
             progress()
@@ -285,10 +305,11 @@ def main():
         protected.update(path.resolve() for path in PROFILE_DIR.glob("*.md"))
     if destinations & protected:
         p.error("Выходной файл не должен заменять исходник или промпт")
-    if not args.force and (output.exists() or checkpoint.exists()):
-        p.error(f"Результат уже существует: {output} или {checkpoint}. Задайте --output либо --force")
+    if not args.force and output.exists():
+        p.error(f"Результат уже существует: {output}. Задайте --output либо --force")
     output.parent.mkdir(parents=True, exist_ok=True)
     print(f"{PROVIDER_NAMES[args.provider]}: модель {args.model}, контекст {args.context_length}", flush=True)
+    args.requested_model = args.model
     args.model = load_model(args.lm_url, args.model, args.context_length, timeout=args.timeout,
                             provider=args.provider, api_key_value=args.api_key)
     context_length = args.context_length
@@ -299,7 +320,11 @@ def main():
         p.error(str(error))
     summary_type = "custom"
     if use_profiles:
-        if args.summary_type == "auto":
+        if args.summary_type == "auto" and checkpoint.is_file() and not args.force:
+            summary_type = resume.read_json(checkpoint).get("summary_type")
+            if summary_type not in SUMMARY_TYPES:
+                p.error("Некорректный профиль в сохранённых частях конспекта")
+        elif args.summary_type == "auto":
             print("Определение формата видео…", flush=True)
             summary_type = classify_summary_type(text, args)
         else:

@@ -3,7 +3,7 @@
     "provider": "lmstudio",
     "base_url": "http://127.0.0.1:1234/v1",
     "api_key": null,
-    "context_length": 131072,
+    "context_length": 32768,
     "whisper": null,
     "speaker": null,
     "translation": null,
@@ -11,6 +11,7 @@
     "vision": "qwen/qwen3.5-9b"
   },
   "transcription": {
+    "asr": "whisper",
     "language": "auto",
     "prompt": "",
     "device": "cpu",

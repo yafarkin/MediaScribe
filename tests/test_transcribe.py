@@ -398,8 +398,13 @@ class TranscriptTests(unittest.TestCase):
             self.assertIn("slides/a.jpg", (repeated / "transcript.md").read_text())
             self.assertEqual(json.loads((repeated / "speakers.json").read_text())[0]["speaker"], "a")
             with patch("sys.argv", ["transcribe.py", str(source), "--no-speakers", "--no-summarize", "--output-language", ""]), patch.object(app, "preflight"):
-                with self.assertRaises(FileExistsError):
+                before = (folder / "transcript.md").stat().st_mtime_ns
+                with patch.object(app, "recognize", side_effect=AssertionError):
                     app.main()
+                    self.assertEqual((folder / "transcript.md").stat().st_mtime_ns, before)
+                    (folder / "transcript.md").unlink()
+                    app.main()
+                    self.assertIn("Пример.", (folder / "transcript.md").read_text())
             source.touch()
             with patch("sys.argv", ["transcribe.py", str(source), "--reuse-transcript", "--no-speakers", "--no-summarize", "--output-language", ""]):
                 with self.assertRaisesRegex(RuntimeError, "исходнику"):

@@ -26,6 +26,7 @@ SCHEMA = {
         "vision": {"transcribe": "vision_model"},
     },
     "transcription": {
+        "asr": {"transcribe": "asr"},
         "language": {"transcribe": "language"},
         "prompt": {"transcribe": "prompt"},
         "device": {"transcribe": "device"},

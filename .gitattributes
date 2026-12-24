@@ -1,0 +1,2 @@
+setup.bat text eol=crlf
+setup.sh text eol=lf
